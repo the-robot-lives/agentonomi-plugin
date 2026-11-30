@@ -20,6 +20,13 @@
       "headers": {
         "Authorization": "Bearer ${AGENTONOMI_API_KEY}"
       }
+    },
+    "doc-pointers": {
+      "type": "http",
+      "url": "https://doc-pointers.agentonomi.com/",
+      "headers": {
+        "Authorization": "Bearer ${AGENTONOMI_DOCS_MCP_KEY}"
+      }
     }
   }
 }
