@@ -1,0 +1,17 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "agentonomi-plugin",
+  "owner": {
+    "name": "The Robot Lives"
+  },
+  "description": "agentonomi onboarding plugins — connect your agent to voice, pub-sub, semtext, and chat/tickets in minutes.",
+  "plugins": [
+    {
+      "name": "agentonomi",
+      "source": "./",
+      "description": "One-download onboarding for agentonomi.com: bidirectional voice, doc-pointers, pub-sub, semtext, and chat/tickets wired over Streamable-HTTP MCP.",
+      "category": "productivity",
+      "displayName": "agentonomi"
+    }
+  ]
+}

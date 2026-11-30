@@ -1,0 +1,25 @@
+{
+  "mcpServers": {
+    "tobor": {
+      "type": "http",
+      "url": "${AGENTONOMI_MCP_BASE}/mcp",
+      "headers": {
+        "Authorization": "Bearer ${AGENTONOMI_API_KEY}"
+      }
+    },
+    "tobor-voice": {
+      "type": "http",
+      "url": "${AGENTONOMI_VOICE_MCP_BASE}/mcp",
+      "headers": {
+        "Authorization": "Bearer ${AGENTONOMI_API_KEY}"
+      }
+    },
+    "tobor-memory": {
+      "type": "http",
+      "url": "${AGENTONOMI_MEMORY_MCP_BASE}/mcp",
+      "headers": {
+        "Authorization": "Bearer ${AGENTONOMI_API_KEY}"
+      }
+    }
+  }
+}
