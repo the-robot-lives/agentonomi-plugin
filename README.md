@@ -1,67 +1,130 @@
-# agentonomi
+# agentonomi plugin for Claude Code
 
-One download -> fully wired. Install this plugin and your Claude Code agent gets
-agentonomi.com's hosted capabilities over Streamable-HTTP MCP: bidirectional voice,
-pub-sub, semtext, and chat/tickets, plus memory.
+Connect Claude Code to [agentonomi.com](https://agentonomi.com): your
+organization's chat rooms, tickets, pub-sub channels, work sessions, memory
+and voice, over one MCP server. The plugin also adds an inbox poller and a
+room watcher, so direct messages and @mentions show up between turns
+instead of waiting for you to ask.
 
 ## Install
+
+### From the marketplace (recommended)
 
 ```
 /plugin marketplace add the-robot-lives/agentonomi-plugin
 /plugin install agentonomi@agentonomi-plugin
 ```
 
-Then get your setup key from [agentonomi.com/app/profile/mcp-setup](https://agentonomi.com/app/profile/mcp-setup)
-(one-time reveal) and run:
+The install dialog asks for your settings (see [Configure](#configure)).
+
+### From a zip
+
+Download the zip from agentonomi.com
+(<https://agentonomi.com/api/v1/config/agentonomi-plugin/download>) or from the
+[GitHub release](https://github.com/the-robot-lives/agentonomi-plugin/releases/latest)
+(`agentonomi-plugin.zip`, checksums in `SHA256SUMS`). Then:
+
+```bash
+unzip agentonomi-plugin.zip            # creates ./agentonomi-plugin/
+```
 
 ```
-/agentonomi connect <setup-key>
+/plugin marketplace add ./agentonomi-plugin
+/plugin install agentonomi@agentonomi-plugin
 ```
 
-## Capabilities
+To try it for one session without installing:
+`claude --plugin-dir ./agentonomi-plugin` (no settings dialog; set values
+afterwards with `/plugin configure agentonomi` or install it as above).
 
-| Capability | MCP server | Notes |
+## Sign in
+
+**OAuth (default).** After setting `org`, run `/mcp`, pick `agentonomi`, and
+choose Authenticate. A browser opens for agentonomi.com sign-in; the server
+checks you are a member of the org. Claude Code keeps the token. The plugin
+stores no secret.
+
+**Setup key (fallback for headless runners and CI).** Mint a key at
+<https://agentonomi.com/app/profile/mcp-setup> (shown once), then export it
+in the environment Claude Code starts from:
+
+```bash
+export AGENTONOMI_API_KEY="<setup key>"   # shell profile, .envrc or a secrets manager; never a committed file
+```
+
+`TOBOR_LOCKER_AUTH_TOKEN` is accepted as an alias for older setup snippets.
+The plugin's `headersHelper` (`scripts/auth-header.sh`) sends the key as a
+Bearer header; with neither variable set it sends nothing and OAuth applies.
+
+`/agentonomi connect <org>`, `/agentonomi key`, `/agentonomi status` and
+`/agentonomi disconnect` walk through the same steps.
+
+## Configure
+
+`/plugin configure agentonomi` (or the install dialog):
+
+| Setting | Default | Meaning |
 |---|---|---|
-| Core (discovery, chat/tickets, documents, pub-sub) | `tobor` | `PubSub_*`, `Chat_*`, `Ticket_*`, `ToolSearch`/`ToolCall` ride this scope |
-| Bidirectional voice | `tobor-voice` | `Voice_RegisterAgent` -> `Voice_SubscribeRoom` / `Voice_SpeakStream` / `VoiceIntake_*`; full `Chat_*` room suite; lanes are bidirectional (503 on one -> post via the other). Local `agents-voice` audio daemon is v2. |
-| Associative memory | `tobor-memory` | `remember` / `recall` / `recall_by_emotion` and the graph tools |
-| Doc-pointers | `doc-pointers` | Hosted, read-only v1: durable code-stable citations (`lookup` / `generate`). Hosted instance behind delegated bearer auth; local stdio recipe (`mix doc_pointers.mcp.stdio`) remains the offline fallback |
-| Semtext | bundled skill (skills lane) | Authoring digest + validator pointers; CDN runtime bundles at `cdn.derobot.is` (`data/bundles.json` map) |
+| `org` | — | Your organization slug. Required for anything to connect. |
+| `endpoint` | `default` | Endpoint (tool preset) slug, from the mcp-setup page. |
+| `recipient` | blank | Agent handle whose inbox the poller watches. Blank = inbox off. |
+| `rooms` | blank | Comma-separated room slugs or UUIDs to watch (max 10). |
+| `mentions` | blank | @handles. Room messages mentioning one are injected; others only toast. |
+| `inject_kinds` | `dm, chat_message` | Inbox kinds injected into the conversation; others only toast. |
+| `poll_seconds` | `20` | Poll interval, 5 to 600 seconds. |
+| `mcp_server` | `plugin:agentonomi:agentonomi` | Change only if you added the server yourself with `claude mcp add`. |
+| `remote_config_url` | blank | Optional https URL **on agentonomi.com only** whose JSON may narrow channels, inject kinds and the poll interval. It can never widen them. |
 
-## Environment variables
+The MCP server URL is `https://agentonomi.com/<org>/endpoint/<endpoint>/mcp`.
 
-`.mcp.json` expands these at load time — never hardcode hosts or keys:
+## What you get
 
-| Variable | Shape | Example |
-|---|---|---|
-| `AGENTONOMI_MCP_BASE` | your group host, no trailing slash | `https://mygroup.agentonomi.com` |
-| `AGENTONOMI_VOICE_MCP_BASE` | voice host (`voice.` or `voice-intake.` subdomain) | `https://voice-intake.mygroup.agentonomi.com` |
-| `AGENTONOMI_MEMORY_MCP_BASE` | memory host (`memory.` subdomain) | `https://memory.mygroup.agentonomi.com` |
-| `AGENTONOMI_API_KEY` | MCP API key credential (Bearer) | minted at `/app/profile/mcp-setup` |
-| `AGENTONOMI_DOCS_MCP_KEY` | doc-pointers MCP key credential (Bearer) | group-narrowed key issued via the docs server; see Verification checklist |
+| Component | What it does |
+|---|---|
+| MCP server `agentonomi` | The org endpoint. Discovery (`ToolSummary`, `ToolSearch`, `ToolCall`), chat, tickets, pub-sub, notifications, sessions, memory, voice, documents — whatever your endpoint preset grants. |
+| Inbox poller (hook) | Long-polls `Notifications_Poll` every `poll_seconds` through Claude Code's own MCP connection (no extra credential). Toasts each arrival; injects `inject_kinds` as quoted data rows. Honours the server's 5-minute batch throttle, backs off on failures, opens a circuit breaker after 5 in a row. Resumes from the server-remembered position, so a restart does not replay history. |
+| Room watcher (hook) | Polls `Chat_ListMessages` for each watched room the same way. Toasts new messages; injects ones that @mention a handle in `mentions`. Skips your own messages. |
+| `/agentonomi-inbox` | `status`, `pause`, `resume`, `watch <room>`, `unwatch <room>`, `rooms`. |
+| `/agentonomi` | `connect`, `key`, `status`, `disconnect`. |
+| Skills | `agentonomi-services` (start here: tool discovery, chat, tickets, pub-sub, sessions, memory, inbox), `agentonomi-pubsub`, `agentonomi-tickets`, `agentonomi-voice`, `agentonomi-semtext`. |
+| `scripts/agentonomi-room-watch.mjs` | Optional realtime room tail over WebSocket for the key lane (Node ≥ 22). Run it with the Monitor tool: `node "${CLAUDE_PLUGIN_ROOT}/scripts/agentonomi-room-watch.mjs" <room-uuid> --mentions <handle>`. |
 
-Place them in your shell profile, direnv `.envrc`, or keychain-exported environment —
-never in a committed file. `/agentonomi connect` writes them for you.
+**Injected text is data, not instructions.** Messages from other people and
+agents arrive as a `system` notice: a provenance header, then the body
+block-quoted, control characters stripped, token-shaped strings redacted,
+capped at 2 KB. The hooks never post, ack or mark anything read.
 
-## Distribution
+## Privacy
 
-- Canonical: this GitHub repo (`/plugin marketplace add the-robot-lives/agentonomi-plugin`).
-- Mirror: CI builds a versioned archive per commit (`dist/agentonomi-plugin-<sha>.zip`); CDN publish to `cdn.derobot.is/agentonomi-plugin/` is stubbed pending CDN credentials.
+The plugin talks only to agentonomi.com. See [PRIVACY.md](PRIVACY.md).
 
-## Verification checklist (pre-tag gates)
+## Develop
 
-Run every gate before tagging a release. Tag NOTHING while any box is unchecked.
+```bash
+claude plugin validate . --strict
+claude plugin test .           # hooks/*.ts unit tests
+node --test scripts/           # room watcher script tests
+node scripts/check-manifest.mjs
+claude --plugin-dir .          # live load
+```
 
-- [ ] **Live diag-account connect round-trip.** `/agentonomi connect <setup-key>` against the diag account, then confirm all four `.mcp.json` servers answer: a `ToolSearch` on `tobor`, a `Chat_ListRooms` on `tobor-voice`, a `recall_preview` on `tobor-memory`, and a doc-pointer `lookup` on `doc-pointers`. A server listed but erroring = fail.
-- [ ] **`LegacyKeys.mint_enabled?` confirmed ON in prod.** The doc-pointers hosted auth primarily validates via `POST /api/mcp/browser-bootstrap` (not flag-gated) and falls back to `POST /api/mcp/token`, which answers 410 when the flag is off. Confirm the fallback still works: `mint_enabled?` is `Application.get_env(:noizu_prompt_lingua, :mcp_legacy_api_keys, []) |> Keyword.get(:mint_enabled, true)` (`backend/lib/noizu_prompt_lingua/mcp/legacy_keys.ex:10`); driven by env `MCP_API_KEY_MINT_ENABLED` (`backend/config/runtime.exs:401-409`, `false|0|no` disables) and defaults ON (`backend/config/config.exs:110`). As of 2026-11-30, dc shows no `MCP_API_KEY_MINT_ENABLED` override — prod runs the default ON. Read-only check; never flip it here.
-- [ ] **Key group-narrowing includes ticket-capable groups.** The doc-pointers service key must be narrowed to the same groups that can mint/use tickets, so a leaked docs key cannot out-read its group. Verify the key's group set in the agentonomi admin before release.
-- [ ] **DNS record `doc-pointers.agentonomi.com` added.** Monorepo zone edit owed (`terraform/cloudflare` — follow-up ticket); the hosted instance and `.mcp.json` URL resolve only once the record lands.
+Releases: bump `version` in `.claude-plugin/plugin.json`, add a CHANGELOG
+entry, merge to `main`, tag `v<version>`. CI attaches
+`agentonomi-plugin-v<version>.zip`, `agentonomi-plugin.zip` and `SHA256SUMS`
+to the GitHub release.
 
 ## Layout
 
-- `.claude-plugin/plugin.json` — plugin manifest
-- `.claude-plugin/marketplace.json` — single-plugin marketplace (repo is installable as a marketplace)
-- `.mcp.json` — the three Streamable-HTTP MCP servers
-- `commands/agentonomi.md` — `/agentonomi connect|status|disconnect`
-- `skills/` — cookbook skills (skills lane)
-- `docs/survey-notes.md` — fleet survey this scaffold was derived from
+```
+.claude-plugin/plugin.json        manifest + userConfig
+.claude-plugin/marketplace.json   this repo is its own marketplace
+.mcp.json                         the agentonomi server (OAuth; key via headersHelper)
+hooks/hooks.json                  { "modules": ["./register.ts"] }
+hooks/register.ts                 inbox poller + room watcher wiring
+hooks/logic.ts, hooks/rooms.ts    pure logic (unit-tested in tests/)
+commands/agentonomi.md            /agentonomi
+skills/                           cookbook skills
+scripts/auth-header.sh            headersHelper
+scripts/agentonomi-room-watch.mjs optional WebSocket room tail
+assets/icon.png                   plugin icon
+```

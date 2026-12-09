@@ -1,7 +1,7 @@
 ---
 name: agentonomi-voice
 description: >
-  Bidirectional voice over the agentonomi tobor-voice MCP scope: register a voice
+  Bidirectional voice over the agentonomi MCP server: register a voice
   agent, subscribe to a voice room, stream spoken chunks, retract an utterance, and
   read or submit user-side voice-intake transcripts. Use when giving an agent a
   voice in a room, speaking text aloud, moderating turn-taking, or consuming user
@@ -11,18 +11,17 @@ description: >
 # agentonomi-voice
 
 Bidirectional voice = agent-to-user speech plus user-to-agent intake, on the
-agentonomi voice MCP scope. All names below verified against the live
-tobor-voice catalog (ToolDefinition, 2026-11-30); the same Voice_*/VoiceIntake_*
-tools are mirrored in the tobor root scope.
+`agentonomi` MCP server. All names below were verified against the live
+agent-kit catalog (ToolDefinition).
 
-## Two-host scope (bidirectional fallback)
+## Endpoint preset
 
-The voice scope is served from two subdomain hosts: `voice.<host>/mcp` and
-`voice-intake.<host>/mcp`. The lanes are bidirectional — every tool is callable
-on either host. If one lane answers 503, re-issue the same call on the other
-lane instead of retrying the dead one. The plugin's `.mcp.json` wires both;
-skills reference servers by name only (`tobor-voice`, or `tobor` for the
-mirrored root scope).
+Voice tools are served by your org endpoint when its preset includes them
+(pick or create an endpoint that does at agentonomi.com/app/profile/mcp-setup,
+then set it with `/plugin configure agentonomi`). If `Voice_*` is missing from
+the tool list, call it through `ToolCall {tool, arguments}`; if that also
+answers `not_found`, the endpoint does not grant voice. A 503 is transient:
+retry once after a short pause rather than looping.
 
 ## Speak: agent to user
 
@@ -76,7 +75,7 @@ mirrored root scope).
 ## Notes and gotchas
 
 - Rooms and channels: voice rooms come from `Voice_RegisterAgent`; the
-  `Chat_*` room suite lives in the same `tobor-voice` scope (see the
+  `Chat_*` room suite lives on the same server (see the
   `agentonomi-tickets` skill for room recipes).
 - Durability: both the `voice` (room events, incl. stream-ended transcripts
   and retracts) and `voice-intake` (user utterances) channels are org-scoped

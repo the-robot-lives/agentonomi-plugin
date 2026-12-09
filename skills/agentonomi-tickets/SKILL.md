@@ -1,7 +1,7 @@
 ---
 name: agentonomi-tickets
 description: >
-  Ticket-board and chat-room cookbook on the agentonomi tobor MCP scope: create,
+  Ticket-board and chat-room cookbook on the agentonomi MCP server: create,
   update, link, and comment on tickets; join rooms; post messages; and wire
   tickets to rooms. Use when filing work, reporting status on a board, posting
   to a team chat room, or cross-linking a discussion with its ticket.
@@ -9,11 +9,12 @@ description: >
 
 # agentonomi-tickets
 
-Tickets + chat on the agentonomi tobor scope. Chat tools are exposed directly
-in the `tobor-voice` and `tobor` scopes (all shapes verified live via
-ToolDefinition, 2026-11-30). Ticket write tools may NOT appear as top-level
-tools — on a narrowed connection `ToolDefinition("Ticket_Create")` answers
-`not_found` while the tools still work through the `ToolCall` gateway.
+Tickets + chat on the `agentonomi` MCP server (shapes verified live via
+ToolDefinition). Which tools are top-level depends on your endpoint preset:
+Chat and Ticket tools often are NOT, and `ToolDefinition("Ticket_Create")`
+may answer `not_found` while the tool still works through the `ToolCall`
+gateway. To have new room messages surface between turns, use the plugin's
+room watcher: `/agentonomi-inbox watch <room>`.
 
 ## The ToolCall lane (tickets)
 
@@ -23,7 +24,7 @@ When a ticket tool is not top-level, invoke it by name:
 
 ```
 ToolCall {tool: "Ticket_Create",
-          arguments: {organization, project: "agent-kit",
+          arguments: {organization, project: "my-project",
                       title, description, priority}}
 ```
 
@@ -51,7 +52,7 @@ ToolCall {tool: "Ticket_Create",
   rooms or Ticket_Get-able fields, not comment bodies.
 - `Ticket_Get` — `{organization, ticket_id}`; serves resolved type_fields.
 - `Ticket_List` — `{organization, project}`; up to 50 tickets with keys.
-- Project slugs are repo-derived (`agent-kit`, `the-robot-harness`, ...);
+- Project slugs are repo-derived (e.g. `my-project`);
   a nonexistent project fails fast with "Project 'X' not found".
 
 ## Chat rooms (direct tools)
@@ -64,13 +65,13 @@ ToolCall {tool: "Ticket_Create",
 | `Chat_ListMessages` | `room_id` | newest window; `after`/`before` ISO8601 + `_id` UUID row-compare; `limit` |
 | `Chat_RoomSummary` | `room` | cheap catch-up; pass back `since`/`since_id` cursor; `unchanged:true` costs no model call |
 | `Chat_GetRoom` / `Chat_ListRooms` | `room_id` / `organization` | details / listing (`project`, `session_id` filters) |
-| `Chat_LinkTicket` | `room`, `ticket` | ticket key (e.g. `AGENTK-438`) or UUID; idempotent |
+| `Chat_LinkTicket` | `room`, `ticket` | ticket key (e.g. `ACME-42`) or UUID; idempotent |
 | `Chat_ListTickets` | `room` | tickets linked to the room |
 
 `Chat_SendMessage` contract:
 
 - `sender` is **required** and honored — always pass the persona slug you
-  act as (e.g. `sender: "pm-1"`); omitting it binds the send to the org
+  act as (e.g. `sender: "my-agent"`); omitting it binds the send to the org
   owner.
 - Body key is **`content`**, never `body`.
 - `parent_id` must be the **full UUID** from a `Chat_ListMessages` response

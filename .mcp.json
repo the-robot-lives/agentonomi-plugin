@@ -1,32 +1,9 @@
 {
   "mcpServers": {
-    "tobor": {
+    "agentonomi": {
       "type": "http",
-      "url": "${AGENTONOMI_MCP_BASE}/mcp",
-      "headers": {
-        "Authorization": "Bearer ${AGENTONOMI_API_KEY}"
-      }
-    },
-    "tobor-voice": {
-      "type": "http",
-      "url": "${AGENTONOMI_VOICE_MCP_BASE}/mcp",
-      "headers": {
-        "Authorization": "Bearer ${AGENTONOMI_API_KEY}"
-      }
-    },
-    "tobor-memory": {
-      "type": "http",
-      "url": "${AGENTONOMI_MEMORY_MCP_BASE}/mcp",
-      "headers": {
-        "Authorization": "Bearer ${AGENTONOMI_API_KEY}"
-      }
-    },
-    "doc-pointers": {
-      "type": "http",
-      "url": "https://doc-pointers.agentonomi.com/",
-      "headers": {
-        "Authorization": "Bearer ${AGENTONOMI_DOCS_MCP_KEY}"
-      }
+      "url": "https://agentonomi.com/${user_config.org}/endpoint/${user_config.endpoint}/mcp",
+      "headersHelper": "${CLAUDE_PLUGIN_ROOT}/scripts/auth-header.sh"
     }
   }
 }

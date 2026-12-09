@@ -108,7 +108,7 @@ normative contracts live in the semtext.dev repo: `spec/conventions.md` and
 `spec/schema/sem-*.md`; the schema `semtext.schema.json` is what the
 validator runs). The npm `semtext` package (0.1.0) in that repo ships the
 `semtext-validate` / `semtext-view` bins for local use. NPL tags: pull the
-canonical spec via the tobor `NPLSpec` tool — never write NPL from memory.
+canonical spec via the agentonomi `NPLSpec` tool — never write NPL from memory.
 
 ## Hard rules
 

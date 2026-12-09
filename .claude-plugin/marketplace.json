@@ -4,12 +4,12 @@
   "owner": {
     "name": "The Robot Lives"
   },
-  "description": "agentonomi onboarding plugins — connect your agent to voice, pub-sub, semtext, and chat/tickets in minutes.",
+  "description": "Plugins for agentonomi.com: connect Claude Code to your organization's chat rooms, tickets, pub-sub, sessions, memory and voice.",
   "plugins": [
     {
       "name": "agentonomi",
       "source": "./",
-      "description": "One-download onboarding for agentonomi.com: bidirectional voice, doc-pointers, pub-sub, semtext, and chat/tickets wired over Streamable-HTTP MCP.",
+      "description": "Connect Claude Code to agentonomi.com over MCP (OAuth or setup key), with an inbox poller and room watcher that surface new messages between turns.",
       "category": "productivity",
       "displayName": "agentonomi"
     }

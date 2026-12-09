@@ -26,17 +26,21 @@ if (entry.source !== './' && !(entry.source && entry.source.source)) fail('marke
 if (market.version && plugin.version) fail('version set in both plugin.json and marketplace entry');
 
 const servers = mcp.mcpServers || mcp;
-const required = ['tobor', 'tobor-voice', 'tobor-memory'];
-for (const name of required) {
-  const s = servers[name];
-  if (!s) fail(`.mcp.json missing server "${name}"`);
-  if (!s.url) fail(`server "${name}" missing url`);
-  if (!s.url.startsWith('${AGENTONOMI_')) fail(`server "${name}" url must start with an AGENTONOMI env placeholder (no hardcoded hosts)`);
-  const auth = (s.headers || {}).Authorization || '';
-  if (!auth.includes('${AGENTONOMI_API_KEY}')) fail(`server "${name}" Authorization must reference \${AGENTONOMI_API_KEY}`);
-  for (const [k, v] of Object.entries(s.headers || {})) {
+const s = servers.agentonomi;
+if (!s) fail('.mcp.json missing server "agentonomi"');
+if (!String(s.url || '').startsWith('https://agentonomi.com/${user_config.org}/endpoint/')) {
+  fail('server "agentonomi" url must be the per-org endpoint built from ${user_config.org}');
+}
+if (s.headers && Object.keys(s.headers).length > 0) fail('server "agentonomi" must not carry static headers (OAuth first; key via headersHelper)');
+if (!String(s.headersHelper || '').includes('scripts/auth-header.sh')) fail('server "agentonomi" headersHelper must be scripts/auth-header.sh');
+for (const [name, srv] of Object.entries(servers)) {
+  for (const [k, v] of Object.entries(srv.headers || {})) {
     if (/\b(sk|key|token|secret)-?[A-Za-z0-9]{12,}/.test(String(v))) fail(`server "${name}" header "${k}" looks like a literal secret`);
   }
 }
+for (const [k, v] of Object.entries(plugin.userConfig || {})) {
+  const d = String(v.default ?? '');
+  if (/the-robot-lives|noizu|tobor\.locker|\bloom\b/i.test(d)) fail(`userConfig.${k} default carries an internal name`);
+}
 
-console.log('OK: manifests structurally valid; .mcp.json uses env placeholders only.');
+console.log('OK: manifests structurally valid; .mcp.json uses userConfig placeholders and no static credentials.');

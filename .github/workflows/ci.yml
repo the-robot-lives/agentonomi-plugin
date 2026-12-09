@@ -2,48 +2,71 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, develop]
+    tags: ['v*']
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
-  validate-and-package:
+  validate-and-test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Validate plugin (claude plugin validate, best-effort)
-        id: claude-validate
-        continue-on-error: true
-        run: |
-          if command -v claude >/dev/null 2>&1; then
-            claude plugin validate . --strict
-          else
-            echo "claude CLI not available in CI — falling back to structural manifest check"
-            exit 1
-          fi
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
 
       - name: Structural manifest check
-        if: steps.claude-validate.outcome == 'failure'
         run: node scripts/check-manifest.mjs
 
-      - name: Package archive
+      - name: Room watcher unit tests
+        run: node --test scripts/
+
+      - name: Header helper never prints a header without a key
+        run: |
+          test "$(env -u AGENTONOMI_API_KEY -u TOBOR_LOCKER_AUTH_TOKEN sh scripts/auth-header.sh)" = '{}'
+          test "$(AGENTONOMI_API_KEY=abc sh scripts/auth-header.sh)" = '{"Authorization":"Bearer abc"}'
+
+      - name: Install Claude Code CLI
+        run: npm install -g @anthropic-ai/claude-code
+
+      - name: claude plugin validate --strict
+        run: claude plugin validate . --strict
+
+      - name: claude plugin test
+        run: claude plugin test .
+
+  release:
+    # On a v* tag: attach the installable zip to a GitHub Release. The zip is
+    # `git archive` of the tag (plain repo content, no secrets), rooted at
+    # agentonomi-plugin/ so `unzip` + `/plugin marketplace add ./agentonomi-plugin` works.
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: validate-and-test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the tag matches plugin.json version
+        run: |
+          want="v$(node -p "require('./.claude-plugin/plugin.json').version")"
+          test "$want" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME != plugin.json $want"; exit 1; }
+
+      - name: Build zip
         run: |
           mkdir -p dist
-          zip -r "dist/agentonomi-plugin-${GITHUB_SHA}.zip" . \
-            -x '.git/*' '.github/*' 'dist/*'
+          git archive --format=zip --prefix=agentonomi-plugin/ -o "dist/agentonomi-plugin-${GITHUB_REF_NAME}.zip" "$GITHUB_REF_NAME"
+          cp "dist/agentonomi-plugin-${GITHUB_REF_NAME}.zip" dist/agentonomi-plugin.zip
+          (cd dist && sha256sum agentonomi-plugin-*.zip agentonomi-plugin.zip > SHA256SUMS)
 
-      - name: Upload archive artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: agentonomi-plugin-${{ github.sha }}
-          path: dist/agentonomi-plugin-*.zip
-
-  # cdn-publish:
-  #   # SEPARATE LANE — needs CDN credentials (cdn.derobot.is) before enabling.
-  #   # Publishes dist/agentonomi-plugin-<tag>.zip to cdn.derobot.is/agentonomi-plugin/
-  #   # on tag pushes; archive sha must match the tag (plan §D).
-  #   if: startsWith(github.ref, 'refs/tags/')
-  #   runs-on: ubuntu-latest
-  #   steps:
-  #     - uses: actions/download-artifact@v4
-  #     - run: echo "CDN publish stub — wire r2/cloudflare credentials here"
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 \
+            || gh release create "$GITHUB_REF_NAME" --title "agentonomi plugin $GITHUB_REF_NAME" --notes "See CHANGELOG.md."
+          gh release upload "$GITHUB_REF_NAME" dist/agentonomi-plugin-*.zip dist/agentonomi-plugin.zip dist/SHA256SUMS --clobber
