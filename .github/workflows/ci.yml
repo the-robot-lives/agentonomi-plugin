@@ -23,7 +23,7 @@ jobs:
         run: node scripts/check-manifest.mjs
 
       - name: Room watcher unit tests
-        run: node --test scripts/
+        run: node --test scripts/agentonomi-room-watch.test.mjs
 
       - name: Header helper never prints a header without a key
         run: |

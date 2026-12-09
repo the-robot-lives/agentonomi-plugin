@@ -103,7 +103,7 @@ The plugin talks only to agentonomi.com. See [PRIVACY.md](PRIVACY.md).
 ```bash
 claude plugin validate . --strict
 claude plugin test .           # hooks/*.ts unit tests
-node --test scripts/           # room watcher script tests
+node --test scripts/agentonomi-room-watch.test.mjs
 node scripts/check-manifest.mjs
 claude --plugin-dir .          # live load
 ```

@@ -1,4 +1,4 @@
-// node --test scripts/  (pure helpers of agentonomi-room-watch)
+// node --test scripts/agentonomi-room-watch.test.mjs  (pure helpers of agentonomi-room-watch)
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
