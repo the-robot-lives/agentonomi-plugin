@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "agentonomi": {
+      "type": "http",
+      "url": "https://agentonomi.com/${user_config.org}/endpoint/${user_config.endpoint}/mcp",
+      "headersHelper": "${CLAUDE_PLUGIN_ROOT}/scripts/auth-header.sh"
+    }
+  }
+}

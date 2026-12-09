@@ -1,0 +1,18 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "agentonomi-plugin",
+  "owner": {
+    "name": "The Robot Lives"
+  },
+  "description": "Plugins for agentonomi.com: connect Claude Code to your organization's chat rooms, tickets, pub-sub, sessions, memory and voice.",
+  "plugins": [
+    {
+      "name": "agentonomi",
+      "source": "./",
+      "description": "Connect Claude Code to agentonomi.com over MCP (OAuth or setup key), with an inbox poller and room watcher that surface new messages between turns.",
+      "category": "productivity",
+      "license": "MIT",
+      "displayName": "agentonomi"
+    }
+  ]
+}
