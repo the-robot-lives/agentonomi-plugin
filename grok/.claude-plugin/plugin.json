@@ -1,0 +1,12 @@
+{
+  "name": "agentonomi",
+  "version": "0.3.0",
+  "description": "Connect Grok Build CLI to agentonomi.com over MCP and tobor-hub v2.1: chat rooms, tickets, pub-sub, sessions, memory, voice, and lifecycle event hooks.",
+  "author": {
+    "name": "The Robot Lives"
+  },
+  "homepage": "https://agentonomi.com",
+  "repository": "https://github.com/the-robot-lives/agentonomi-plugin",
+  "license": "MIT",
+  "mcpServers": "./.mcp.json"
+}

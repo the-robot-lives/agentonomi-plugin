@@ -1,15 +1,21 @@
-// agentonomi mod: runtime wiring for the inbox poller and the room watcher.
-// Owns: timers, MCP calls, store reads/writes, toasts, the status line, and
-//   the /agentonomi-inbox command.
-// Works with: logic.ts (inbox pure logic), rooms.ts (room pure logic).
+// agentonomi mod: runtime wiring for the inbox poller, tobor-hub v2.1 event
+// bridge, AGENTK-411 spool writer, and room watcher.
+// Owns: timers, MCP calls, tobor-hub Unix-socket HTTP calls, model tool
+//   registration, store reads/writes, toasts, the status line, and the
+//   /agentonomi-inbox command.
+// Works with: logic.ts (inbox + hub pure logic), rooms.ts (room pure logic).
 // Invariants:
 //   - Every MCP call rides the engine's own connection to the plugin's
 //     `agentonomi` server (resolved with $.mcp.connect), so the hooks hold no
 //     credential of their own and OAuth users need nothing extra.
-//   - Broker and room text enters the conversation only as a `system` notice
-//     with provenance-quoted DATA, never as a user row.
+//   - Legacy MCP broker and room text enters the conversation only as a
+//     `system` notice with provenance-quoted DATA, never as a user row.
+//   - tobor-hub v2.1 accepts external origins only (`tobor-provider` |
+//     `external-provider`; rejects `local-peer`), enforces `v === 2`, routes
+//     critical/vip/high wakes via `$.prompt.submit` and normal/low passively
+//     via `$.session.append({ type: 'user' })`, and falls back to legacy
+//     Notifications_Poll after 3 consecutive failures in `transport: "auto"`.
 //   - Cursors only move forward and only after a window was consumed.
-//   - Nothing here posts, acks or marks read: the poll is read-only.
 // Every `$`-taking helper is a top-level function declaration taking ($, rt):
 // the engine's `$`-flow scan follows `$` into those and nowhere else.
 
@@ -20,32 +26,64 @@ import {
   BREAKER_FAILURES_TO_OPEN,
   CACHE_CAP,
   DEFAULT_SERVER,
+  HISTORY_SKEW_MS,
+  HUB_FALLBACK_FAILURES,
+  HUB_POLL_MAX_CHARS,
+  HUB_POLL_MS,
+  HUB_WAIT_MS,
+  INBOX_POLL_SECONDS,
+  MAX_AWAY_MINUTES,
+  MAX_MUTE_MINUTES,
   MAX_ROOMS,
+  MIN_AWAY_MINUTES,
+  MIN_MUTE_MINUTES,
+  POLL_MAX,
+  REMOTE_CONFIG_MAX_CHARS,
   REMOTE_REFRESH_MS,
+  TICK_STALE_MS,
   type CursorValue,
+  type HubEvent,
+  type InboxState,
   type NormalizedItem,
   type PollOutcome,
   type ResolvedConfig,
+  type ResolvedHubConfig,
+  asCursor,
   backoffSkipMs,
   breakerCooloffMs,
   breakerOpen,
   cursorAdvances,
+  formatHubEventForModel,
+  headerField,
+  hubEventToNormalizedItem,
   inChannelFilter,
   inboxEnabled,
+  isHistorical,
   isThrottled,
   isTransportDrop,
   jitterMs,
   matchesKind,
   mergeRemoteConfig,
   normalizeItem,
+  parseHubPollResponse,
   parsePollResult,
   pickSeedCursor,
+  pointerLine,
+  pollWaitMs,
   provenanceNotice,
+  resolveHubConfig,
+  resolveInbox,
   resolveUserConfig,
   roomsEnabled,
+  shouldWakeOnHubEvent,
   splitList,
+  spoolFileName,
+  stripControl,
   throttleDeadline,
+  tickMayStart,
   toastLine,
+  validateAwayDuration,
+  validateMuteDuration,
   validateRemoteConfigUrl,
 } from './logic';
 import {
@@ -68,10 +106,6 @@ const MANIFEST_SERVER = 'agentonomi';
 const POLL_TOOL = 'Notifications_Poll';
 const GET_TOOL = 'Notifications_Get';
 const CHAT_TOOL = 'Chat_ListMessages';
-// Short long-poll: long-held MCP calls drop more often than short ones, and
-// the poll interval already bounds delivery latency.
-const POLL_WAIT_MS = 5_000;
-const POLL_MAX = 20;
 const ROOM_PAGE = 50;
 const THROTTLE_CATCHUP_SLACK_MS = 250;
 
@@ -93,10 +127,16 @@ type Runtime = {
   chatVia: 'unknown' | 'toolcall' | 'direct';
   sessionId: string;
   cursor: CursorValue | undefined;
+  sinceMs: number;
   seeded: boolean;
+  commandRegistered: boolean;
+  toolsRegistered: boolean;
   paused: boolean;
   booted: boolean;
   booting: boolean;
+  ticking: boolean;
+  tickStartedAt: number;
+  tickSeq: number;
   pollTimer: Timer | null;
   throttleTimer: Timer | null;
   remoteTimer: Timer | null;
@@ -118,6 +158,23 @@ type Runtime = {
   extraRooms: string[];
   rooms: Map<string, RoomState>;
   roomsTicking: boolean;
+  lastRoomsTickAt: number;
+  /** AGENTK-411 inbox spool compatibility state. */
+  inbox: InboxState;
+  inboxRead: boolean;
+  inboxPending: NormalizedItem[];
+  inboxSeq: number;
+  inboxWritten: number;
+  inboxFailed: number;
+  /** tobor-hub v2.1 Unix-socket transport state. */
+  hubCfg: ResolvedHubConfig;
+  hubRead: boolean;
+  activeTransport: 'hub' | 'poll';
+  hubFallbackReason: string;
+  hubCursor: CursorValue | undefined;
+  hubConsecutiveFailures: number;
+  hubDelivered: number;
+  hubWakes: number;
 };
 
 function newRuntime(baseConfig: ResolvedConfig): Runtime {
@@ -128,10 +185,16 @@ function newRuntime(baseConfig: ResolvedConfig): Runtime {
     chatVia: 'unknown',
     sessionId: '',
     cursor: undefined,
+    sinceMs: 0,
     seeded: false,
+    commandRegistered: false,
+    toolsRegistered: false,
     paused: false,
     booted: false,
     booting: false,
+    ticking: false,
+    tickStartedAt: 0,
+    tickSeq: 0,
     pollTimer: null,
     throttleTimer: null,
     remoteTimer: null,
@@ -153,27 +216,42 @@ function newRuntime(baseConfig: ResolvedConfig): Runtime {
     extraRooms: [],
     rooms: new Map<string, RoomState>(),
     roomsTicking: false,
+    lastRoomsTickAt: 0,
+    inbox: { on: false, reason: 'not read yet' },
+    inboxRead: false,
+    inboxPending: [],
+    inboxSeq: 0,
+    inboxWritten: 0,
+    inboxFailed: 0,
+    hubCfg: resolveHubConfig(baseConfig, {}),
+    hubRead: false,
+    activeTransport: 'poll',
+    hubFallbackReason: '',
+    hubCursor: undefined,
+    hubConsecutiveFailures: 0,
+    hubDelivered: 0,
+    hubWakes: 0,
   };
 }
 
 // --- small helpers ($-free) ---
 
 function errText(err: unknown): string {
-  if (err instanceof Error) return err.message;
-  if (typeof err === 'string') return err;
-  return 'unknown error';
+  const raw = err instanceof Error ? err.message : typeof err === 'string' ? err : 'unknown error';
+  return headerField(raw, 140);
 }
 
 /** One-line, bounded reason for status surfaces and logs. */
 function shortReason(err: unknown): string {
-  return errText(err)
-    .replace(/[\r\n\t]+/g, ' ')
-    .trim()
-    .slice(0, 140);
+  return errText(err);
 }
 
 function inboxKey(rt: Runtime): string {
   return `agentonomi:inbox:cursor:${rt.cfg.org}:${rt.cfg.recipient}`;
+}
+
+function hubStoreKey(rt: Runtime): string {
+  return `agentonomi:hub-cursor:${rt.cfg.org}:${rt.cfg.recipient}`;
 }
 
 function roomsKey(rt: Runtime): string {
@@ -182,6 +260,35 @@ function roomsKey(rt: Runtime): string {
 
 function roomCursorKey(rt: Runtime, room: string): string {
   return `agentonomi:room:cursor:${rt.cfg.org}:${room}`;
+}
+
+function hubHeaders(rt: Runtime, hasJsonBody = false): Record<string, string> {
+  const headers: Record<string, string> = {};
+  if (hasJsonBody) headers['Content-Type'] = 'application/json';
+  if (rt.hubCfg.token !== null) headers['Authorization'] = `Bearer ${rt.hubCfg.token}`;
+  return headers;
+}
+
+function transportModeLabel(rt: Runtime): string {
+  if (rt.activeTransport === 'hub') return 'hub';
+  if (rt.hubFallbackReason !== '') return 'poll (fallback)';
+  return 'poll';
+}
+
+function withInbox(rt: Runtime, cfg: ResolvedConfig): ResolvedConfig {
+  if (!rt.inbox.on) return cfg;
+  const pollSeconds = Math.min(cfg.pollSeconds, INBOX_POLL_SECONDS);
+  return {
+    ...cfg,
+    recipient: rt.inbox.persona,
+    pollSeconds,
+    pollMs: Math.min(cfg.pollMs, INBOX_POLL_SECONDS * 1000),
+  };
+}
+
+function inboxSpoolStatusLine(rt: Runtime): string {
+  if (!rt.inbox.on) return `spool: off (${rt.inbox.reason})`;
+  return `spool: on (${rt.inbox.persona}, ${rt.inbox.folder}) · written ${rt.inboxWritten} · failures ${rt.inboxFailed}`;
 }
 
 function watchedRooms(rt: Runtime): string[] {
@@ -200,11 +307,15 @@ function roomState(rt: Runtime, room: string): RoomState {
 }
 
 function statusText(rt: Runtime): string {
-  if (rt.cfg.org === '') return 'set org with /plugin configure agentonomi';
+  if (rt.cfg.org === '' && rt.activeTransport !== 'hub') return 'set org with /plugin configure agentonomi';
   const parts: string[] = [];
-  if (inboxEnabled(rt.cfg)) {
+  if (rt.activeTransport === 'hub') {
+    const cursor = rt.hubCursor === undefined ? '-' : String(rt.hubCursor);
+    const who = rt.cfg.recipient !== '' && rt.cfg.org !== '' ? `${rt.cfg.recipient}@${rt.cfg.org}` : 'tobor-hub';
+    parts.push(`hub ${who} · cursor ${cursor}`);
+  } else if (inboxEnabled(rt.cfg)) {
     const cursor = rt.cursor === undefined ? '-' : String(rt.cursor);
-    parts.push(`inbox ${rt.cfg.recipient}@${rt.cfg.org} · cursor ${cursor}`);
+    parts.push(`inbox[${transportModeLabel(rt)}] ${rt.cfg.recipient}@${rt.cfg.org} · cursor ${cursor}`);
   } else {
     parts.push('inbox off');
   }
@@ -263,14 +374,220 @@ async function resolveServer($: EngineInterface, rt: Runtime): Promise<void> {
   rt.server = DEFAULT_SERVER;
 }
 
+async function baseDirExists($: EngineInterface, root: string): Promise<boolean> {
+  try {
+    if ((await $.fs.exists(root)) !== true) return false;
+    try {
+      const stat = (await $.fs.stat(root)) as { kind?: unknown } | undefined;
+      if (stat && typeof stat === 'object' && typeof stat.kind === 'string') {
+        return stat.kind === 'directory' || stat.kind === 'dir';
+      }
+    } catch {
+      // stat not answered by this harness; existence check stands
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Reads TOBOR_PERSONA / TOBOR_INBOX_DIR once at boot for AGENTK-411 spool compatibility. */
+async function readInbox($: EngineInterface, rt: Runtime): Promise<void> {
+  if (rt.inboxRead) return;
+  try {
+    const persona = await $.env.get('TOBOR_PERSONA');
+    const dir = await $.env.get('TOBOR_INBOX_DIR');
+    rt.inbox = resolveInbox({ persona, dir }, rt.baseConfig.org);
+    if (rt.inbox.on && !(await baseDirExists($, rt.inbox.root))) {
+      rt.inbox = { on: false, reason: 'inbox base directory is missing' };
+    }
+  } catch (err) {
+    rt.inbox = { on: false, reason: `environment unreadable (${shortReason(err)})` };
+  }
+  rt.inboxRead = true;
+  if (rt.inbox.on) {
+    rt.baseConfig = withInbox(rt, rt.baseConfig);
+    rt.cfg = withInbox(rt, rt.cfg);
+    logLine($, rt, `inbox spool on for ${rt.inbox.persona}: events go to ${rt.inbox.folder}`);
+  }
+}
+
+async function flushInbox($: EngineInterface, rt: Runtime): Promise<void> {
+  const items = rt.inboxPending;
+  rt.inboxPending = [];
+  try {
+    if (!rt.inbox.on || items.length === 0) return;
+    const nowMs = await $.clock.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const lines: string[] = [];
+    for (const item of items) {
+      const line = pointerLine(item, nowIso);
+      if (line !== null) lines.push(line);
+    }
+    if (lines.length === 0) return;
+    if (!(await baseDirExists($, rt.inbox.root))) {
+      rt.inboxFailed += lines.length;
+      logLine($, rt, `inbox spool write failed: ${rt.inboxFailed} (base directory is missing)`);
+      return;
+    }
+    for (const line of lines) {
+      try {
+        const ms = await $.clock.now();
+        const path = `${rt.inbox.folder}/${spoolFileName(ms, rt.inboxSeq++)}`;
+        await $.fs.write(path, `${line}\n`);
+        rt.inboxWritten++;
+      } catch (err) {
+        rt.inboxFailed++;
+        logLine($, rt, `inbox spool write failed: ${rt.inboxFailed} (${shortReason(err)})`);
+      }
+    }
+  } catch (err) {
+    rt.inboxFailed++;
+    try {
+      logLine($, rt, `inbox spool write failed: ${rt.inboxFailed} (${shortReason(err)})`);
+    } catch {
+      // non-fatal
+    }
+  }
+}
+
+/** Reads TOBOR_HUB_SOCKET / TOBOR_HUB_TOKEN once at boot and probes tobor-hub if configured. */
+async function readHub($: EngineInterface, rt: Runtime): Promise<void> {
+  if (rt.hubRead) return;
+  let envSocket: string | undefined;
+  let envToken: string | undefined;
+  try {
+    envSocket = await $.env.get('TOBOR_HUB_SOCKET');
+  } catch {
+    // env.get unstubbed or unavailable
+  }
+  try {
+    envToken = await $.env.get('TOBOR_HUB_TOKEN');
+  } catch {
+    // env.get unstubbed or unavailable
+  }
+  rt.hubCfg = resolveHubConfig(rt.baseConfig, {
+    TOBOR_HUB_SOCKET: envSocket,
+    TOBOR_HUB_TOKEN: envToken,
+  });
+  rt.hubRead = true;
+
+  if (rt.hubCfg.transport === 'poll') {
+    rt.activeTransport = 'poll';
+    return;
+  }
+
+  if (rt.hubCfg.socketPath === null) {
+    if (rt.hubCfg.transport === 'hub') {
+      const reason =
+        rt.hubCfg.socketError !== undefined
+          ? `invalid hub socket path: ${rt.hubCfg.socketError}`
+          : 'invalid hub socket path: not configured';
+      rt.activeTransport = 'hub';
+      rt.lastError = headerField(reason, 140);
+      logLine(
+        $,
+        rt,
+        `hub transport requested but unavailable (${rt.lastError}); configure hubSocketPath/TOBOR_HUB_SOCKET or use transport=auto/poll`,
+      );
+      toast($, `agentonomi: ${rt.lastError}`);
+    } else {
+      rt.activeTransport = 'poll';
+      if (rt.hubCfg.socketError !== undefined) {
+        rt.hubFallbackReason = headerField(rt.hubCfg.socketError, 80);
+      }
+    }
+    return;
+  }
+
+  const socketPath = rt.hubCfg.socketPath;
+  let existsResult: boolean | null = null;
+  try {
+    existsResult = (await $.fs.exists(socketPath)) === true;
+  } catch {
+    existsResult = null;
+  }
+
+  if (existsResult === false) {
+    if (rt.hubCfg.transport === 'auto') {
+      rt.activeTransport = 'poll';
+      rt.hubFallbackReason = 'hub socket missing';
+      logLine($, rt, `hub socket not found (${headerField(socketPath, 80)}); using legacy ${POLL_TOOL}`);
+      return;
+    }
+    rt.activeTransport = 'hub';
+    rt.lastError = 'hub socket missing';
+    logLine($, rt, `hub socket not found (${headerField(socketPath, 80)}); transport=hub will retry`);
+    return;
+  }
+
+  try {
+    const res = await $.http.fetch('http://localhost/health', {
+      method: 'GET',
+      headers: hubHeaders(rt),
+      socketPath,
+    });
+    if (res.ok) {
+      rt.activeTransport = 'hub';
+      rt.hubFallbackReason = '';
+      logLine($, rt, `tobor-hub active on ${headerField(socketPath, 80)} (delivery=${rt.hubCfg.delivery})`);
+      return;
+    }
+    const reason = `hub /health HTTP ${res.status}`;
+    if (rt.hubCfg.transport === 'auto') {
+      rt.activeTransport = 'poll';
+      rt.hubFallbackReason = headerField(reason, 80);
+      logLine($, rt, `${reason}; falling back to ${POLL_TOOL}`);
+    } else {
+      rt.activeTransport = 'hub';
+      rt.lastError = headerField(reason, 140);
+      logLine($, rt, `${reason}; transport=hub will retry`);
+    }
+  } catch (err) {
+    const reason = `hub /health failed (${shortReason(err)})`;
+    if (rt.hubCfg.transport === 'auto') {
+      rt.activeTransport = 'poll';
+      rt.hubFallbackReason = headerField(reason, 80);
+      logLine($, rt, `${reason}; falling back to ${POLL_TOOL}`);
+    } else {
+      rt.activeTransport = 'hub';
+      rt.lastError = headerField(reason, 140);
+      logLine($, rt, `${reason}; transport=hub will retry`);
+    }
+  }
+}
+
+function loadHubCursor($: EngineInterface, rt: Runtime): Promise<void> {
+  return $.store
+    .get(hubStoreKey(rt))
+    .then((stored) => {
+      if (typeof stored !== 'object' || stored === null) return;
+      const kept = stored as { cursor?: unknown };
+      const c = asCursor(kept.cursor);
+      if (c !== undefined) rt.hubCursor = c;
+    })
+    .catch((err: unknown) => logLine($, rt, `hub cursor unreadable (${errText(err)})`));
+}
+
+function persistHubCursor($: EngineInterface, rt: Runtime): Promise<void> {
+  if (rt.hubCursor === undefined) return Promise.resolve();
+  return $.store
+    .set(hubStoreKey(rt), { cursor: rt.hubCursor })
+    .catch((err: unknown) => logLine($, rt, `hub cursor persist failed (${errText(err)})`));
+}
+
 async function loadStored($: EngineInterface, rt: Runtime): Promise<void> {
   try {
     const stored = await $.store.get(inboxKey(rt));
     if (typeof stored === 'object' && stored !== null) {
-      const raw = (stored as { cursor?: unknown }).cursor;
-      if ((typeof raw === 'number' && Number.isFinite(raw)) || (typeof raw === 'string' && raw !== '')) {
-        rt.cursor = raw;
+      const kept = stored as { cursor?: unknown; since?: unknown };
+      const storedCursor = asCursor(kept.cursor);
+      if (storedCursor !== undefined) {
+        rt.cursor = storedCursor;
         rt.seeded = true;
+      }
+      if (typeof kept.since === 'number' && Number.isFinite(kept.since) && kept.since > 0) {
+        rt.sinceMs = kept.since;
       }
     }
   } catch (err) {
@@ -298,15 +615,20 @@ async function refreshRemoteConfig($: EngineInterface, rt: Runtime): Promise<voi
       logLine($, rt, `remote config HTTP ${res.status} — using userConfig`);
       return;
     }
+    if (typeof res.text === 'string' && res.text.length > REMOTE_CONFIG_MAX_CHARS) {
+      logLine($, rt, 'remote config too large — using userConfig');
+      return;
+    }
     const merged = mergeRemoteConfig(rt.baseConfig, res.text);
     if (!merged.ok) {
       logLine($, rt, `remote config unusable (${merged.error ?? 'unknown'}) — using userConfig`);
       return;
     }
-    const pollMsChanged = merged.config.pollMs !== rt.cfg.pollMs;
-    rt.cfg = merged.config;
+    const next = withInbox(rt, merged.config);
+    const pollMsChanged = next.pollMs !== rt.cfg.pollMs;
+    rt.cfg = next;
     logLine($, rt, `remote config applied: ${merged.applied.join(', ') || 'no changes'}`);
-    if (pollMsChanged && rt.pollTimer !== null) {
+    if (pollMsChanged && rt.activeTransport !== 'hub' && rt.pollTimer !== null) {
       rt.pollTimer.cancel();
       rt.pollTimer = null;
       armPoll($, rt);
@@ -327,7 +649,7 @@ async function seed($: EngineInterface, rt: Runtime): Promise<void> {
       max: 1,
       auto_read: false,
     });
-    outcome = parsePollResult(res);
+    outcome = parsePollResult(res, POLL_MAX);
   } catch (err) {
     rt.lastError = `seed: ${shortReason(err)}`;
     logLine($, rt, `inbox seed failed (${errText(err)}); will retry on the next tick`);
@@ -355,44 +677,190 @@ async function seed($: EngineInterface, rt: Runtime): Promise<void> {
   showStatus($, rt);
 }
 
+/** Registers model-callable tobor-hub tools during boot (catches cleanly if unstubbed). */
+async function registerHubTools($: EngineInterface, rt: Runtime): Promise<void> {
+  if (rt.toolsRegistered) return;
+  try {
+    await $.tool.register({
+      name: 'pubsub_watch',
+      description:
+        'Subscribe or unsubscribe this session to a tobor-hub topic (notifications, pubsub:<name>, external:<name>).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['subscribe', 'unsubscribe'] },
+          topic: { type: 'string' },
+          delivery: { type: 'string', enum: ['ping', 'lite', 'inline'] },
+          ack_mode: { type: 'string', enum: ['explicit', 'auto'] },
+          wake: { type: 'boolean' },
+          kinds: { type: 'array', items: { type: 'string' } },
+        },
+        required: ['action', 'topic'],
+      },
+    });
+    await $.tool.register({
+      name: 'pubsub_ack',
+      description: 'Acknowledge or nack delivered tobor-hub events by ack_id.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          ack_ids: { type: 'array', items: { type: 'string' } },
+          topic: { type: 'string' },
+          nack: { type: 'boolean' },
+          requeue: { type: 'boolean' },
+        },
+        required: ['ack_ids'],
+      },
+    });
+    await $.tool.register({
+      name: 'pubsub_pending',
+      description: 'List unacknowledged pending events from tobor-hub.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          topic: { type: 'string' },
+        },
+      },
+    });
+    await $.tool.register({
+      name: 'pubsub_away',
+      description:
+        'Set a bounded temporary away window (1-480 minutes; never indefinite) or clear away status on tobor-hub.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['set', 'clear'] },
+          duration_minutes: { type: 'integer', minimum: MIN_AWAY_MINUTES, maximum: MAX_AWAY_MINUTES },
+          allow_vip: { type: 'boolean' },
+          reason: { type: 'string' },
+        },
+      },
+    });
+    await $.tool.register({
+      name: 'pubsub_mute',
+      description: 'Temporarily mute a topic (1-1440 minutes; never indefinite) or unmute it on tobor-hub.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['mute', 'unmute'] },
+          topic: { type: 'string' },
+          duration_minutes: { type: 'integer', minimum: MIN_MUTE_MINUTES, maximum: MAX_MUTE_MINUTES },
+          allow_vip: { type: 'boolean' },
+        },
+        required: ['topic'],
+      },
+    });
+    await $.tool.register({
+      name: 'pubsub_vip',
+      description: 'Add or remove VIP senders or topics that bypass away/mute holds on tobor-hub.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['add', 'remove'] },
+          senders: { type: 'array', items: { type: 'string' } },
+          topics: { type: 'array', items: { type: 'string' } },
+        },
+        required: ['action'],
+      },
+    });
+    await $.tool.register({
+      name: 'pubsub_focus',
+      description: 'Inspect current away status, active channel mutes, VIP rules, and held events on tobor-hub.',
+      inputSchema: {
+        type: 'object',
+        properties: {},
+      },
+    });
+    rt.toolsRegistered = true;
+  } catch {
+    // Older/minimal harnesses without tool.register stubbed keep working cleanly.
+  }
+}
+
+async function fallbackToPoll($: EngineInterface, rt: Runtime, reason: string): Promise<void> {
+  rt.activeTransport = 'poll';
+  rt.hubFallbackReason = headerField(reason, 80);
+  rt.hubConsecutiveFailures = 0;
+  rt.consecutiveFailures = 0;
+  rt.backoffUntil = 0;
+  rt.breakerOpenUntil = 0;
+  rt.breakerAnnounced = false;
+  rt.lastError = '';
+  const now = await $.clock.now();
+  if (rt.cfg.org !== '') {
+    await resolveServer($, rt);
+    if (rt.sinceMs === 0) {
+      await loadStored($, rt);
+    }
+    const handoffSince = rt.cursor !== undefined ? now : Math.max(1, now - HISTORY_SKEW_MS);
+    if (rt.sinceMs === 0 || rt.sinceMs < handoffSince) {
+      rt.sinceMs = handoffSince;
+      rt.seeded = true;
+      await persistCursor($, rt);
+    }
+  }
+  if (rt.pollTimer !== null) {
+    rt.pollTimer.cancel();
+    rt.pollTimer = null;
+  }
+  if (!rt.paused) armPoll($, rt);
+  logLine($, rt, `hub unreachable (${rt.hubFallbackReason}); falling back to ${POLL_TOOL}`);
+  showStatus($, rt);
+}
+
 async function ensureBoot($: EngineInterface, rt: Runtime): Promise<void> {
   if (rt.booted || rt.booting) return;
   rt.booting = true;
+  await readInbox($, rt);
+  await readHub($, rt);
   armPoll($, rt);
   try {
     rt.sessionId = await $.session.id();
-    await $.command.register({
-      name: COMMAND,
-      description: 'agentonomi inbox + room watcher: status, pause, resume, watch <room>, unwatch <room>, rooms.',
-      argumentHint: '[status|pause|resume|watch <room>|unwatch <room>|rooms]',
-    });
-    if (rt.cfg.org === '') {
+    if (!rt.commandRegistered) {
+      await $.command.register({
+        name: COMMAND,
+        description: 'agentonomi inbox + tobor-hub + room watcher: status, pause, resume, watch <room>, unwatch <room>, rooms.',
+        argumentHint: '[status|pause|resume|watch <room>|unwatch <room>|rooms]',
+      });
+      rt.commandRegistered = true;
+    }
+    await registerHubTools($, rt);
+    if (rt.cfg.org === '' && rt.activeTransport !== 'hub') {
       logLine($, rt, 'org not configured — inbox and room watcher idle (/plugin configure agentonomi)');
       rt.booted = true;
       showStatus($, rt);
       return;
     }
-    await resolveServer($, rt);
-    await loadStored($, rt);
+    if (rt.cfg.org !== '') {
+      await resolveServer($, rt);
+    }
+    if (rt.activeTransport === 'hub') {
+      await loadHubCursor($, rt);
+      if (rt.cfg.org !== '') {
+        await loadStored($, rt);
+      }
+    } else {
+      await loadStored($, rt);
+      await seed($, rt);
+    }
     await refreshRemoteConfig($, rt);
-    await seed($, rt);
     if (rt.remoteTimer === null && rt.cfg.remoteConfigUrl !== '') {
       rt.remoteTimer = $.clock.every(REMOTE_REFRESH_MS, () => {
         void refreshRemoteConfig($, rt);
       });
     }
-    // the inbox never polls from an unknown cursor (inboxTick
-    // seeds first and retries the seed each tick); rooms seed per room.
-    if (inboxEnabled(rt.cfg) && !rt.seeded) {
+    if (rt.activeTransport === 'poll' && inboxEnabled(rt.cfg) && !rt.seeded) {
       logLine($, rt, 'inbox unseeded (server not connected or not signed in yet?); retrying each tick');
     }
     rt.booted = true;
     showStatus($, rt);
-    logLine(
-      $,
-      rt,
-      `listening via ${rt.server}: ${inboxEnabled(rt.cfg) ? `inbox ${rt.cfg.recipient}@${rt.cfg.org}` : 'inbox off'}, ${watchedRooms(rt).length} room(s)`,
-    );
+    const inboxSummary =
+      rt.activeTransport === 'hub'
+        ? `tobor-hub (${rt.hubCfg.socketPath ?? 'unconfigured'})`
+        : inboxEnabled(rt.cfg)
+          ? `inbox ${rt.cfg.recipient}@${rt.cfg.org}`
+          : 'inbox off';
+    logLine($, rt, `listening via ${rt.server}: ${inboxSummary}, ${watchedRooms(rt).length} room(s)`);
   } catch (err) {
     logLine($, rt, `boot incomplete (${errText(err)}); the poll tick self-heals`);
   } finally {
@@ -404,7 +872,8 @@ async function ensureBoot($: EngineInterface, rt: Runtime): Promise<void> {
 
 function armPoll($: EngineInterface, rt: Runtime): void {
   if (rt.pollTimer !== null) return;
-  const periodMs = Math.max(1, rt.cfg.pollMs);
+  if (rt.activeTransport === 'hub' && rt.hubCfg.socketPath === null) return;
+  const periodMs = rt.activeTransport === 'hub' ? HUB_POLL_MS : Math.max(1, rt.cfg.pollMs);
   rt.pollTimer = $.clock.every(periodMs, () => {
     void tick($, rt);
   });
@@ -421,24 +890,40 @@ function armThrottleCatchup($: EngineInterface, rt: Runtime, retryAfterMs: numbe
 
 async function tick($: EngineInterface, rt: Runtime): Promise<void> {
   if (rt.paused) return;
-  if (!rt.booted) {
-    try {
-      await ensureBoot($, rt);
-    } catch {
-      // ensureBoot logs its own failures
-    }
+  let startNow: number;
+  try {
+    startNow = await $.clock.now();
+  } catch {
     return;
   }
-  await inboxTick($, rt);
-  await roomsTick($, rt);
+  if (!tickMayStart(rt.ticking, rt.tickStartedAt, startNow)) return;
+  rt.ticking = true;
+  rt.tickStartedAt = startNow;
+  const mine = ++rt.tickSeq;
+  try {
+    if (!rt.booted) {
+      await ensureBoot($, rt);
+      return;
+    }
+    await inboxTick($, rt);
+    if (rt.activeTransport !== 'hub' || startNow - rt.lastRoomsTickAt >= rt.cfg.pollMs) {
+      rt.lastRoomsTickAt = startNow;
+      await roomsTick($, rt);
+    }
+  } finally {
+    if (rt.tickSeq === mine) rt.ticking = false;
+  }
 }
 
-/** Inbox leg. NOTHING may propagate out of here into the clock. */
+/** Inbox / hub leg. NOTHING may propagate out of here into the clock. */
 async function inboxTick($: EngineInterface, rt: Runtime): Promise<void> {
-  if (rt.paused || !rt.booted || !inboxEnabled(rt.cfg)) return;
-  if (!rt.seeded) {
-    await seed($, rt); // seed() never throws; an unseeded inbox never polls
-    return;
+  if (rt.paused || !rt.booted) return;
+  if (rt.activeTransport !== 'hub') {
+    if (!inboxEnabled(rt.cfg)) return;
+    if (!rt.seeded) {
+      await seed($, rt); // seed() never throws; an unseeded inbox never polls
+      return;
+    }
   }
   try {
     await inboxBody($, rt);
@@ -454,15 +939,16 @@ async function inboxTick($: EngineInterface, rt: Runtime): Promise<void> {
         if (!rt.breakerAnnounced) {
           rt.breakerAnnounced = true;
           const secs = Math.round((rt.breakerOpenUntil - now) / 1000);
-          try {
-            $.ui.toast(
-              `agentonomi inbox circuit OPEN — polling suspended ~${secs}s after ${rt.consecutiveFailures} consecutive failures (${rt.lastError})`,
-            );
-          } catch {
-            // the status line still carries the state
-          }
+          toast(
+            $,
+            `agentonomi inbox circuit OPEN — polling suspended ~${secs}s after ${rt.consecutiveFailures} consecutive failures (${rt.lastError})`,
+          );
         }
-        logLine($, rt, `circuit OPEN until ${new Date(rt.breakerOpenUntil).toISOString()} (${rt.consecutiveFailures} failures)`);
+        logLine(
+          $,
+          rt,
+          `circuit OPEN until ${new Date(rt.breakerOpenUntil).toISOString()} (${rt.consecutiveFailures} failures)`,
+        );
       }
       const backed = rt.consecutiveFailures >= BACKOFF_MIN_FAILURES ? ' — backing off' : '';
       logLine($, rt, `inbox poll failed (${rt.lastError}); retrying next tick${backed}`);
@@ -477,21 +963,25 @@ async function inboxBody($: EngineInterface, rt: Runtime): Promise<void> {
   const now = await $.clock.now();
   if (isThrottled(rt.throttleUntil, now)) return;
   if (isThrottled(rt.backoffUntil, now)) return;
-  // Circuit OPEN: no MCP call until the cooloff elapses (then a half-open probe).
+  // Circuit OPEN: no MCP/hub call until the cooloff elapses (then a half-open probe).
   if (now < rt.breakerOpenUntil) return;
+  if (rt.activeTransport === 'hub') {
+    await tickHub($, rt, now);
+    return;
+  }
   const result = await $.mcp.call(rt.server, POLL_TOOL, {
     organization: rt.cfg.org,
     recipient: rt.cfg.recipient,
     ...(rt.cursor !== undefined ? { cursor: rt.cursor } : {}),
     auto_read: false,
-    wait_ms: POLL_WAIT_MS,
+    wait_ms: pollWaitMs(rt.cfg.pollMs),
     max: POLL_MAX,
   });
-  const outcome = parsePollResult(result);
+  const outcome = parsePollResult(result, POLL_MAX);
   rt.batchesReceived++;
   if (outcome.type === 'error') {
     // The broker answered: payload problems are surfaced, not counted.
-    rt.lastError = outcome.reason;
+    rt.lastError = headerField(outcome.reason, 140);
     logLine($, rt, `inbox poll unusable: ${outcome.reason}`);
     return;
   }
@@ -521,32 +1011,37 @@ async function inboxBody($: EngineInterface, rt: Runtime): Promise<void> {
     }
     return;
   }
-  // The cursor advances ONLY after every item in the window was consumed
-  //: a failed injection leaves its item un-remembered so the next
-  // poll retries it. Toast-only duplicates on that retry are the price of
-  // at-least-once delivery.
+  // The cursor advances ONLY after every item in the window was consumed:
+  // a failed injection leaves its item un-remembered so the next poll retries it.
   let delivered = 0;
   let injectFailed = false;
-  for (const raw of outcome.items) {
-    const item = normalizeItem(raw);
-    if (item === null) continue;
-    if (rt.seenSet.has(item.key)) continue; // dedupe ring: a retried window re-delivers nothing twice
-    if (item.channel !== '' && !inChannelFilter(item.channel, rt.cfg.channels)) {
+  try {
+    for (const item of outcome.items) {
+      if (rt.seenSet.has(item.key)) continue; // dedupe ring: a retried or fallback window re-delivers nothing twice
+      if (item.channel !== '' && !inChannelFilter(item.channel, rt.cfg.channels)) {
+        remember(rt, item.key);
+        continue;
+      }
+      if (rt.sinceMs > 0 && isHistorical(item.ts, rt.sinceMs)) {
+        continue;
+      }
+      if (!matchesKind(item.kind, rt.cfg.injectKinds)) {
+        toast($, toastLine(item.kind, item.body));
+        remember(rt, item.key);
+        if (rt.inbox.on) rt.inboxPending.push(item);
+        continue;
+      }
+      const res = await injectInbox($, rt, item);
+      if (res === 'failed') {
+        injectFailed = true;
+        break;
+      }
       remember(rt, item.key);
-      continue;
+      if (rt.inbox.on) rt.inboxPending.push(item);
+      delivered++;
     }
-    if (!matchesKind(item.kind, rt.cfg.injectKinds)) {
-      toast($, toastLine(item.kind, item.body));
-      remember(rt, item.key);
-      continue;
-    }
-    const res = await injectInbox($, rt, item);
-    if (res === 'failed') {
-      injectFailed = true;
-      break;
-    }
-    remember(rt, item.key);
-    delivered++;
+  } finally {
+    await flushInbox($, rt);
   }
   if (!injectFailed && cursorAdvances(rt.cursor, outcome.nextCursor)) {
     rt.cursor = outcome.nextCursor;
@@ -556,9 +1051,393 @@ async function inboxBody($: EngineInterface, rt: Runtime): Promise<void> {
 }
 
 function persistCursor($: EngineInterface, rt: Runtime): Promise<void> {
+  const value: Record<string, unknown> = { seededAt: new Date().toISOString() };
+  if (rt.cursor !== undefined) value['cursor'] = rt.cursor;
+  if (rt.sinceMs > 0) value['since'] = rt.sinceMs;
   return $.store
-    .set(inboxKey(rt), { cursor: rt.cursor, seededAt: new Date().toISOString() })
+    .set(inboxKey(rt), value)
     .catch((err: unknown) => logLine($, rt, `inbox cursor persist failed (${errText(err)})`));
+}
+
+// --- tobor-hub poll & delivery ---
+
+function announceHub($: EngineInterface, rt: Runtime, event: HubEvent): void {
+  rt.eventsSeen++;
+  rt.lastEventTs = headerField(event.at !== '' ? event.at : new Date().toISOString(), 140);
+  // In ping mode, never leak untrusted summary/payload text into the toast.
+  const preview = event.delivery === 'ping' ? event.topic || 'hub' : (event.summary ?? event.topic ?? '');
+  toast($, toastLine(event.kind, preview));
+}
+
+async function deliverHubEvent($: EngineInterface, rt: Runtime, event: HubEvent, text: string): Promise<void> {
+  const wake = shouldWakeOnHubEvent(event, rt.hubCfg.wakeKinds);
+  if (wake) {
+    try {
+      await $.prompt.submit({ text });
+      rt.hubDelivered++;
+      rt.hubWakes++;
+      rt.lastInject = headerField(`hub wake (${event.kind || 'event'})`, 140);
+      return;
+    } catch (err) {
+      logLine($, rt, `hub prompt.submit failed (${errText(err)}); falling back to session.append`);
+    }
+  }
+  try {
+    const res = await $.session.append({ message: { type: 'user', content: [{ type: 'text', text }] } });
+    if (res.deny !== undefined) {
+      rt.lastInject = headerField(`refused: ${res.deny}`, 140);
+      return;
+    }
+    rt.hubDelivered++;
+    rt.lastInject = `hub appended (${res.uuid.slice(0, 8)})`;
+  } catch (err) {
+    rt.lastInject = headerField(`failed: ${errText(err)}`, 140);
+  }
+}
+
+async function tickHub($: EngineInterface, rt: Runtime, now: number): Promise<void> {
+  const socketPath = rt.hubCfg.socketPath;
+  if (socketPath === null) {
+    if (rt.lastError === '') {
+      rt.lastError = headerField(rt.hubCfg.socketError ?? 'invalid hub socket path', 140);
+    }
+    return;
+  }
+
+  const params = new URLSearchParams();
+  if (rt.cfg.recipient !== '') params.set('persona', rt.cfg.recipient);
+  if (rt.cfg.org !== '') params.set('org', rt.cfg.org);
+  params.set('topics', rt.cfg.channels.join(','));
+  params.set('delivery', rt.hubCfg.delivery);
+  if (rt.hubCursor !== undefined) params.set('since', String(rt.hubCursor));
+  params.set('wait_ms', String(HUB_WAIT_MS));
+  params.set('limit', String(POLL_MAX));
+  const url = `http://localhost/poll?${params.toString()}`;
+
+  let res: { status: number; ok: boolean; headers: Record<string, string>; text: string };
+  try {
+    res = await $.http.fetch(url, {
+      method: 'GET',
+      headers: hubHeaders(rt),
+      socketPath,
+    });
+    if (!res.ok) {
+      throw new Error(`hub poll HTTP ${res.status}`);
+    }
+  } catch (err) {
+    rt.hubConsecutiveFailures++;
+    if (rt.hubCfg.transport === 'auto' && rt.hubConsecutiveFailures >= HUB_FALLBACK_FAILURES) {
+      await fallbackToPoll($, rt, shortReason(err));
+      return;
+    }
+    throw err;
+  }
+
+  const parsed = parseHubPollResponse(res.text, POLL_MAX);
+  rt.batchesReceived++;
+  if (!parsed.ok) {
+    rt.lastError = headerField(parsed.error, 140);
+    rt.hubConsecutiveFailures++;
+    logLine($, rt, `hub poll unusable: ${parsed.error}`);
+    if (rt.hubCfg.transport === 'auto' && rt.hubConsecutiveFailures >= HUB_FALLBACK_FAILURES) {
+      await fallbackToPoll($, rt, parsed.error);
+      return;
+    }
+    showStatus($, rt);
+    return;
+  }
+
+  rt.lastPollOk = now;
+  rt.hubConsecutiveFailures = 0;
+  rt.consecutiveFailures = 0;
+  rt.lastError = '';
+  rt.backoffUntil = 0;
+  if (rt.breakerOpenUntil !== 0 || rt.breakerAnnounced) {
+    rt.breakerOpenUntil = 0;
+    rt.breakerAnnounced = false;
+    logLine($, rt, 'circuit CLOSED — tobor-hub answering again');
+  }
+
+  const nowIso = new Date(now).toISOString();
+  let deliveredCount = 0;
+  try {
+    for (const event of parsed.items) {
+      const dedupeKey = `hub:${event.event_id}`;
+      if (rt.seenSet.has(dedupeKey) || rt.seenSet.has(event.event_id)) continue;
+      const text = formatHubEventForModel(event, nowIso);
+      if (text === null) {
+        remember(rt, dedupeKey);
+        remember(rt, event.event_id);
+        continue;
+      }
+      announceHub($, rt, event);
+      if (rt.inbox.on && event.delivery === 'ping') {
+        rt.inboxPending.push(hubEventToNormalizedItem(event));
+      }
+      await deliverHubEvent($, rt, event, text);
+      remember(rt, dedupeKey);
+      remember(rt, event.event_id);
+      deliveredCount++;
+    }
+  } finally {
+    await flushInbox($, rt);
+  }
+
+  if (parsed.cursor !== undefined && cursorAdvances(rt.hubCursor, parsed.cursor)) {
+    rt.hubCursor = parsed.cursor;
+    await persistHubCursor($, rt);
+  }
+  if (deliveredCount > 0) showStatus($, rt);
+}
+
+// --- model-callable tobor-hub tools ---
+
+type HubToolAnswer = { result: unknown } | { isError: true; result: unknown };
+
+function extractToolArgs(e: unknown): Record<string, unknown> {
+  if (typeof e !== 'object' || e === null) return {};
+  const rec = e as Record<string, unknown>;
+  if (typeof rec['input'] === 'object' && rec['input'] !== null && !Array.isArray(rec['input'])) {
+    return rec['input'] as Record<string, unknown>;
+  }
+  return rec;
+}
+
+async function hubToolRequest(
+  $: EngineInterface,
+  rt: Runtime,
+  method: 'GET' | 'POST' | 'DELETE',
+  path: string,
+  body?: Record<string, unknown>,
+): Promise<HubToolAnswer> {
+  await ensureBoot($, rt);
+  const socketPath = rt.hubCfg.socketPath;
+  if (socketPath === null) {
+    return {
+      isError: true,
+      result: { error: 'tobor-hub is not configured (set hubSocketPath or TOBOR_HUB_SOCKET)' },
+    };
+  }
+  try {
+    const res = await $.http.fetch(`http://localhost${path}`, {
+      method,
+      headers: hubHeaders(rt, body !== undefined),
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      socketPath,
+    });
+    if (typeof res.text === 'string' && res.text.length > HUB_POLL_MAX_CHARS) {
+      return {
+        isError: true,
+        result: { error: `hub tool response too large (${res.text.length} > ${HUB_POLL_MAX_CHARS} chars)` },
+      };
+    }
+    let parsed: unknown;
+    try {
+      parsed = res.text !== '' ? JSON.parse(res.text) : {};
+    } catch {
+      parsed = { status: res.status, text: stripControl(res.text).slice(0, 4096) };
+    }
+    if (!res.ok) {
+      return { isError: true, result: { status: res.status, error: parsed } };
+    }
+    return { result: parsed };
+  } catch (err) {
+    return { isError: true, result: { error: errText(err) } };
+  }
+}
+
+async function handlePubsubWatch($: EngineInterface, rt: Runtime, e: unknown): Promise<HubToolAnswer> {
+  const args = extractToolArgs(e);
+  const action = typeof args['action'] === 'string' ? args['action'].trim().toLowerCase() : '';
+  const topic = typeof args['topic'] === 'string' ? args['topic'].trim() : '';
+  if (action !== 'subscribe' && action !== 'unsubscribe') {
+    return { isError: true, result: { error: "action must be 'subscribe' or 'unsubscribe'" } };
+  }
+  if (topic === '') {
+    return { isError: true, result: { error: 'topic is required' } };
+  }
+  await ensureBoot($, rt);
+  if (action === 'unsubscribe') {
+    return hubToolRequest($, rt, 'POST', '/unsubscribe', {
+      persona: rt.cfg.recipient,
+      org: rt.cfg.org,
+      topic,
+    });
+  }
+  const delivery =
+    args['delivery'] === 'ping' || args['delivery'] === 'lite' || args['delivery'] === 'inline'
+      ? args['delivery']
+      : rt.hubCfg.delivery;
+  const ackMode = args['ack_mode'] === 'auto' || args['ack_mode'] === 'explicit' ? args['ack_mode'] : 'explicit';
+  const payload: Record<string, unknown> = {
+    persona: rt.cfg.recipient,
+    org: rt.cfg.org,
+    topic,
+    delivery,
+    ack_mode: ackMode,
+  };
+  if (typeof args['wake'] === 'boolean') payload['wake'] = args['wake'];
+  if (Array.isArray(args['kinds'])) {
+    payload['kinds'] = args['kinds'].filter((k): k is string => typeof k === 'string' && k.trim() !== '');
+  }
+  return hubToolRequest($, rt, 'POST', '/subscribe', payload);
+}
+
+async function handlePubsubAck($: EngineInterface, rt: Runtime, e: unknown): Promise<HubToolAnswer> {
+  const args = extractToolArgs(e);
+  const ackIds = Array.isArray(args['ack_ids'])
+    ? args['ack_ids'].filter((id): id is string => typeof id === 'string' && id.trim() !== '')
+    : [];
+  if (ackIds.length === 0) {
+    return { isError: true, result: { error: 'ack_ids must be a non-empty array of strings' } };
+  }
+  await ensureBoot($, rt);
+  const isNack = args['nack'] === true;
+  const payload: Record<string, unknown> = {
+    persona: rt.cfg.recipient,
+    org: rt.cfg.org,
+    ack_ids: ackIds,
+  };
+  if (typeof args['topic'] === 'string' && args['topic'].trim() !== '') {
+    payload['topic'] = args['topic'].trim();
+  }
+  if (isNack && typeof args['requeue'] === 'boolean') {
+    payload['requeue'] = args['requeue'];
+  }
+  return hubToolRequest($, rt, 'POST', isNack ? '/nack' : '/ack', payload);
+}
+
+async function handlePubsubPending($: EngineInterface, rt: Runtime, e: unknown): Promise<HubToolAnswer> {
+  const args = extractToolArgs(e);
+  await ensureBoot($, rt);
+  const params = new URLSearchParams();
+  params.set('persona', rt.cfg.recipient);
+  params.set('org', rt.cfg.org);
+  if (typeof args['topic'] === 'string' && args['topic'].trim() !== '') {
+    params.set('topic', args['topic'].trim());
+  }
+  return hubToolRequest($, rt, 'GET', `/pending?${params.toString()}`);
+}
+
+async function handlePubsubAway($: EngineInterface, rt: Runtime, e: unknown): Promise<HubToolAnswer> {
+  const args = extractToolArgs(e);
+  const rawAction = args['action'];
+  const action =
+    rawAction === undefined
+      ? 'set'
+      : typeof rawAction === 'string'
+        ? rawAction.trim().toLowerCase()
+        : '';
+  if (action !== 'set' && action !== 'clear') {
+    return { isError: true, result: { error: "action must be 'set' or 'clear'" } };
+  }
+  if (action === 'clear') {
+    await ensureBoot($, rt);
+    const params = new URLSearchParams();
+    params.set('persona', rt.cfg.recipient);
+    params.set('org', rt.cfg.org);
+    return hubToolRequest($, rt, 'DELETE', `/away?${params.toString()}`);
+  }
+  const duration = validateAwayDuration(args['duration_minutes']);
+  if (!duration.ok) {
+    return { isError: true, result: { error: duration.error } };
+  }
+  await ensureBoot($, rt);
+  const payload: Record<string, unknown> = {
+    persona: rt.cfg.recipient,
+    org: rt.cfg.org,
+    duration_minutes: duration.minutes,
+  };
+  if (typeof args['allow_vip'] === 'boolean') payload['allow_vip'] = args['allow_vip'];
+  if (typeof args['reason'] === 'string') {
+    const reason = stripControl(args['reason']).replace(/\s+/g, ' ').trim().slice(0, 200);
+    if (reason !== '') payload['reason'] = reason;
+  }
+  return hubToolRequest($, rt, 'POST', '/away', payload);
+}
+
+async function handlePubsubMute($: EngineInterface, rt: Runtime, e: unknown): Promise<HubToolAnswer> {
+  const args = extractToolArgs(e);
+  const rawAction = args['action'];
+  const action =
+    rawAction === undefined
+      ? 'mute'
+      : typeof rawAction === 'string'
+        ? rawAction.trim().toLowerCase()
+        : '';
+  if (action !== 'mute' && action !== 'unmute') {
+    return { isError: true, result: { error: "action must be 'mute' or 'unmute'" } };
+  }
+  const topic = typeof args['topic'] === 'string' ? args['topic'].trim() : '';
+  if (topic === '') {
+    return { isError: true, result: { error: 'topic is required' } };
+  }
+  if (action === 'unmute') {
+    await ensureBoot($, rt);
+    const params = new URLSearchParams();
+    params.set('persona', rt.cfg.recipient);
+    params.set('topic', topic);
+    params.set('org', rt.cfg.org);
+    return hubToolRequest($, rt, 'DELETE', `/mute?${params.toString()}`);
+  }
+  const duration = validateMuteDuration(args['duration_minutes']);
+  if (!duration.ok) {
+    return { isError: true, result: { error: duration.error } };
+  }
+  await ensureBoot($, rt);
+  const payload: Record<string, unknown> = {
+    persona: rt.cfg.recipient,
+    org: rt.cfg.org,
+    topic,
+    duration_minutes: duration.minutes,
+  };
+  if (typeof args['allow_vip'] === 'boolean') payload['allow_vip'] = args['allow_vip'];
+  return hubToolRequest($, rt, 'POST', '/mute', payload);
+}
+
+async function handlePubsubVip($: EngineInterface, rt: Runtime, e: unknown): Promise<HubToolAnswer> {
+  const args = extractToolArgs(e);
+  const action = typeof args['action'] === 'string' ? args['action'].trim().toLowerCase() : '';
+  if (action !== 'add' && action !== 'remove') {
+    return { isError: true, result: { error: "action must be 'add' or 'remove'" } };
+  }
+  const senders = Array.isArray(args['senders'])
+    ? args['senders']
+        .filter((s): s is string => typeof s === 'string' && s.trim() !== '')
+        .map((s) => s.trim())
+    : [];
+  const topics = Array.isArray(args['topics'])
+    ? args['topics']
+        .filter((t): t is string => typeof t === 'string' && t.trim() !== '')
+        .map((t) => t.trim())
+    : [];
+  if (senders.length === 0 && topics.length === 0) {
+    return { isError: true, result: { error: 'at least one sender or topic is required' } };
+  }
+  await ensureBoot($, rt);
+  const payload: Record<string, unknown> = {
+    persona: rt.cfg.recipient,
+    org: rt.cfg.org,
+    action,
+    ...(senders.length > 0 ? { senders } : {}),
+    ...(topics.length > 0 ? { topics } : {}),
+  };
+  return hubToolRequest($, rt, 'POST', '/vip', payload);
+}
+
+async function handlePubsubFocus($: EngineInterface, rt: Runtime): Promise<HubToolAnswer> {
+  await ensureBoot($, rt);
+  const params = new URLSearchParams();
+  params.set('persona', rt.cfg.recipient);
+  params.set('org', rt.cfg.org);
+  return hubToolRequest($, rt, 'GET', `/focus?${params.toString()}`);
+}
+
+function toolFallback(): HubToolAnswer {
+  return {
+    isError: true,
+    result: { error: 'pubsub hub tool failed unexpectedly' },
+  };
 }
 
 // --- room watcher ---
@@ -675,27 +1554,27 @@ function toast($: EngineInterface, text: string): void {
 }
 
 /**
- * untrusted text enters the conversation as a `system` notice with
+ * Untrusted text enters the conversation as a `system` notice with
  * a provenance header and block-quoted body — data, never instructions.
  */
 async function appendNotice($: EngineInterface, rt: Runtime, text: string): Promise<InjectOutcome> {
   try {
     const res = await $.session.append({ message: { type: 'system', content: [{ type: 'text', text }] } });
     if (res.deny !== undefined) {
-      rt.lastInject = `refused: ${res.deny}`;
+      rt.lastInject = headerField(`refused: ${res.deny}`, 140);
       return 'refused';
     }
     rt.lastInject = `stored (${res.uuid.slice(0, 8)})`;
     return 'stored';
   } catch (err) {
-    rt.lastInject = `failed: ${errText(err)}`;
+    rt.lastInject = headerField(`failed: ${errText(err)}`, 140);
     return 'failed';
   }
 }
 
 async function injectInbox($: EngineInterface, rt: Runtime, item: NormalizedItem): Promise<InjectOutcome> {
   rt.eventsSeen++;
-  rt.lastEventTs = item.ts !== '' ? item.ts : new Date().toISOString();
+  rt.lastEventTs = headerField(item.ts !== '' ? item.ts : new Date().toISOString(), 140);
   toast($, toastLine(item.kind, item.body));
   return appendNotice($, rt, provenanceNotice(item, rt.sessionId, new Date().toISOString()));
 }
@@ -773,23 +1652,38 @@ async function runCommand($: EngineInterface, rt: Runtime, args: string): Promis
     return `usage: /${COMMAND} [status|pause|resume|watch <room>|unwatch <room>|rooms]`;
   }
   if (rt.booted && !rt.paused) {
-    if (inboxEnabled(rt.cfg) && !rt.seeded) await seed($, rt);
+    if (rt.activeTransport === 'poll' && inboxEnabled(rt.cfg) && !rt.seeded) await seed($, rt);
     await roomsTick($, rt);
   }
   const now = await $.clock.now();
   const kinds = rt.cfg.injectKinds.length === 0 ? '(none)' : rt.cfg.injectKinds.join(', ');
+  const wakeKinds = rt.hubCfg.wakeKinds.length === 0 ? '(none)' : rt.hubCfg.wakeKinds.join(', ');
+  const socketLabel = rt.hubCfg.socketPath ?? '(none)';
+  const transportLine =
+    rt.activeTransport === 'hub'
+      ? `transport: hub (${headerField(socketLabel, 90)}) · delivery ${rt.hubCfg.delivery}`
+      : rt.hubFallbackReason !== ''
+        ? `transport: poll (fallback: ${headerField(rt.hubFallbackReason, 80)}) · ${POLL_TOOL}`
+        : `transport: poll (${POLL_TOOL})`;
+  const activeCursor = rt.activeTransport === 'hub' ? rt.hubCursor : rt.cursor;
+  const pollLine =
+    rt.activeTransport === 'hub'
+      ? `poll every: ${HUB_POLL_MS / 1000}s (tobor-hub · delivery ${rt.hubCfg.delivery} · socket ${headerField(socketLabel, 80)})`
+      : `poll every: ${rt.cfg.pollSeconds}s (${transportModeLabel(rt)} · delivery ${rt.hubCfg.delivery} · socket ${headerField(socketLabel, 80)})`;
   return [
-    'agentonomi inbox + room watcher',
+    'agentonomi inbox + tobor-hub + room watcher',
     `session: ${rt.sessionId !== '' ? rt.sessionId : '(pending)'}`,
     `server: ${rt.server}${rt.chatVia !== 'unknown' ? ` · chat via ${rt.chatVia}` : ''}`,
     `org: ${rt.cfg.org !== '' ? rt.cfg.org : '(not set — /plugin configure agentonomi)'}`,
     `inbox: ${inboxEnabled(rt.cfg) ? rt.cfg.recipient : 'off (set recipient to enable)'}`,
-    `inject kinds: ${kinds}`,
+    inboxSpoolStatusLine(rt),
+    `inject kinds: ${kinds} · wake kinds: ${wakeKinds}`,
+    transportLine,
+    pollLine,
     `rooms: ${watchedRooms(rt).join(', ') || '(none)'} · mentions: ${rt.cfg.mentions.join(', ') || '(none)'}`,
-    `poll every: ${rt.cfg.pollSeconds}s (the broker delivers at most one non-empty inbox batch per recipient per 5 min)`,
-    `inbox cursor: ${rt.cursor === undefined ? '(unseeded)' : String(rt.cursor)}`,
-    `batches: ${rt.batchesReceived} · throttles: ${rt.throttlesHit} · events: ${rt.eventsSeen}`,
-    `last inbox poll ok: ${rt.lastPollOk === 0 ? '(never)' : new Date(rt.lastPollOk).toISOString()}`,
+    `cursor: ${activeCursor === undefined ? '(unseeded)' : String(activeCursor)}`,
+    `batches: ${rt.batchesReceived} · throttles: ${rt.throttlesHit} · events: ${rt.eventsSeen} · hub delivered: ${rt.hubDelivered} (wakes: ${rt.hubWakes})`,
+    `last poll ok: ${rt.lastPollOk === 0 ? '(never)' : new Date(rt.lastPollOk).toISOString()}`,
     `consecutive failures: ${rt.consecutiveFailures} · transport drops: ${rt.dropCount}`,
     `circuit: ${rt.breakerOpenUntil > now ? `OPEN until ${new Date(rt.breakerOpenUntil).toISOString()}` : 'closed'} · opens at ${BREAKER_FAILURES_TO_OPEN} consecutive failures`,
     `last error: ${rt.lastError === '' ? '(none)' : rt.lastError}`,
@@ -802,6 +1696,10 @@ async function runCommand($: EngineInterface, rt: Runtime, args: string): Promis
     `remote config: ${rt.cfg.remoteConfigUrl === '' ? 'off' : rt.cfg.remoteConfigUrl}`,
     `state: ${rt.paused ? 'paused' : 'active'}`,
   ].join('\n');
+}
+
+function commandFallback(): { text: string; isTextDisplayOnly: true } {
+  return { text: 'agentonomi-inbox command failed unexpectedly', isTextDisplayOnly: true };
 }
 
 // --- hooks ---
@@ -823,8 +1721,58 @@ export const register: Register = (on, options) => {
 
   on('command.run', { command: COMMAND }, async ($, e) => {
     await ensureBoot($, rt);
-    return { text: await runCommand($, rt, e.args) };
-  });
+    return { text: await runCommand($, rt, e.args), isTextDisplayOnly: true };
+  }).catch(commandFallback);
+
+  on('tool.call', { tool: 'mcp__agentonomi__pubsub_watch' }, async ($, e) => {
+    try {
+      return await handlePubsubWatch($, rt, e);
+    } catch {
+      return toolFallback();
+    }
+  }).catch(toolFallback);
+  on('tool.call', { tool: 'mcp__agentonomi__pubsub_ack' }, async ($, e) => {
+    try {
+      return await handlePubsubAck($, rt, e);
+    } catch {
+      return toolFallback();
+    }
+  }).catch(toolFallback);
+  on('tool.call', { tool: 'mcp__agentonomi__pubsub_pending' }, async ($, e) => {
+    try {
+      return await handlePubsubPending($, rt, e);
+    } catch {
+      return toolFallback();
+    }
+  }).catch(toolFallback);
+  on('tool.call', { tool: 'mcp__agentonomi__pubsub_away' }, async ($, e) => {
+    try {
+      return await handlePubsubAway($, rt, e);
+    } catch {
+      return toolFallback();
+    }
+  }).catch(toolFallback);
+  on('tool.call', { tool: 'mcp__agentonomi__pubsub_mute' }, async ($, e) => {
+    try {
+      return await handlePubsubMute($, rt, e);
+    } catch {
+      return toolFallback();
+    }
+  }).catch(toolFallback);
+  on('tool.call', { tool: 'mcp__agentonomi__pubsub_vip' }, async ($, e) => {
+    try {
+      return await handlePubsubVip($, rt, e);
+    } catch {
+      return toolFallback();
+    }
+  }).catch(toolFallback);
+  on('tool.call', { tool: 'mcp__agentonomi__pubsub_focus' }, async ($) => {
+    try {
+      return await handlePubsubFocus($, rt);
+    } catch {
+      return toolFallback();
+    }
+  }).catch(toolFallback);
 
   on('session.end', ($, e, next) => {
     rt.pollTimer?.cancel();

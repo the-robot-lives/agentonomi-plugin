@@ -1,0 +1,35 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "tobor-hub subscribe --fail-open --topics inbox:self && tobor-hub poll --wait-ms 0 --format grok-session-start --fail-open"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "tobor-hub poll --wait-ms 0 --format grok-post-tool --fail-open"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "tobor-hub poll --wait-ms 0 --format grok-stop --fail-open"
+          }
+        ]
+      }
+    ]
+  }
+}
