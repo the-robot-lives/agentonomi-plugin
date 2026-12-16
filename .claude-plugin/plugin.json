@@ -101,7 +101,7 @@
       "type": "string",
       "title": "Wake kinds",
       "description": "Comma-separated tobor-hub event kinds that wake an idle session when priority is absent (critical/vip/high always wake; normal/low stay passive).",
-      "default": "mention, dm, user_question"
+      "default": "mention,dm,user_question"
     }
   }
 }

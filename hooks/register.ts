@@ -108,6 +108,7 @@ const GET_TOOL = 'Notifications_Get';
 const CHAT_TOOL = 'Chat_ListMessages';
 const ROOM_PAGE = 50;
 const THROTTLE_CATCHUP_SLACK_MS = 250;
+const HUB_DELIVERY_MAX_RETRIES = 3;
 
 // --- per-register-instance state (one record per module load) ---
 
@@ -173,6 +174,7 @@ type Runtime = {
   hubFallbackReason: string;
   hubCursor: CursorValue | undefined;
   hubConsecutiveFailures: number;
+  hubDeliveryRetries: Map<string, number>;
   hubDelivered: number;
   hubWakes: number;
 };
@@ -229,6 +231,7 @@ function newRuntime(baseConfig: ResolvedConfig): Runtime {
     hubFallbackReason: '',
     hubCursor: undefined,
     hubConsecutiveFailures: 0,
+    hubDeliveryRetries: new Map<string, number>(),
     hubDelivered: 0,
     hubWakes: 0,
   };
@@ -1069,15 +1072,26 @@ function announceHub($: EngineInterface, rt: Runtime, event: HubEvent): void {
   toast($, toastLine(event.kind, preview));
 }
 
-async function deliverHubEvent($: EngineInterface, rt: Runtime, event: HubEvent, text: string): Promise<void> {
+type HubDeliverOutcome = 'delivered' | 'refused' | 'failed';
+
+async function deliverHubEvent(
+  $: EngineInterface,
+  rt: Runtime,
+  event: HubEvent,
+  text: string,
+): Promise<HubDeliverOutcome> {
   const wake = shouldWakeOnHubEvent(event, rt.hubCfg.wakeKinds);
   if (wake) {
     try {
-      await $.prompt.submit({ text });
-      rt.hubDelivered++;
-      rt.hubWakes++;
-      rt.lastInject = headerField(`hub wake (${event.kind || 'event'})`, 140);
-      return;
+      const submitRes = (await $.prompt.submit({ text })) as { deny?: unknown } | undefined;
+      if (submitRes !== undefined && submitRes !== null && submitRes.deny !== undefined) {
+        logLine($, rt, `hub prompt.submit refused (${headerField(submitRes.deny, 80)}); falling back to session.append`);
+      } else {
+        rt.hubDelivered++;
+        rt.hubWakes++;
+        rt.lastInject = headerField(`hub wake (${event.kind || 'event'})`, 140);
+        return 'delivered';
+      }
     } catch (err) {
       logLine($, rt, `hub prompt.submit failed (${errText(err)}); falling back to session.append`);
     }
@@ -1086,12 +1100,14 @@ async function deliverHubEvent($: EngineInterface, rt: Runtime, event: HubEvent,
     const res = await $.session.append({ message: { type: 'user', content: [{ type: 'text', text }] } });
     if (res.deny !== undefined) {
       rt.lastInject = headerField(`refused: ${res.deny}`, 140);
-      return;
+      return 'refused';
     }
     rt.hubDelivered++;
     rt.lastInject = `hub appended (${res.uuid.slice(0, 8)})`;
+    return 'delivered';
   } catch (err) {
     rt.lastInject = headerField(`failed: ${errText(err)}`, 140);
+    return 'failed';
   }
 }
 
@@ -1136,15 +1152,12 @@ async function tickHub($: EngineInterface, rt: Runtime, now: number): Promise<vo
   const parsed = parseHubPollResponse(res.text, POLL_MAX);
   rt.batchesReceived++;
   if (!parsed.ok) {
-    rt.lastError = headerField(parsed.error, 140);
     rt.hubConsecutiveFailures++;
-    logLine($, rt, `hub poll unusable: ${parsed.error}`);
     if (rt.hubCfg.transport === 'auto' && rt.hubConsecutiveFailures >= HUB_FALLBACK_FAILURES) {
       await fallbackToPoll($, rt, parsed.error);
       return;
     }
-    showStatus($, rt);
-    return;
+    throw new Error(`hub poll unusable: ${parsed.error}`);
   }
 
   rt.lastPollOk = now;
@@ -1160,6 +1173,7 @@ async function tickHub($: EngineInterface, rt: Runtime, now: number): Promise<vo
 
   const nowIso = new Date(now).toISOString();
   let deliveredCount = 0;
+  let deliveryFailed = false;
   try {
     for (const event of parsed.items) {
       const dedupeKey = `hub:${event.event_id}`;
@@ -1170,11 +1184,35 @@ async function tickHub($: EngineInterface, rt: Runtime, now: number): Promise<vo
         remember(rt, event.event_id);
         continue;
       }
+      const outcome = await deliverHubEvent($, rt, event, text);
+      if (outcome !== 'delivered') {
+        const attempts = (rt.hubDeliveryRetries.get(dedupeKey) ?? 0) + 1;
+        if (attempts < HUB_DELIVERY_MAX_RETRIES) {
+          if (rt.hubDeliveryRetries.size >= CACHE_CAP) rt.hubDeliveryRetries.clear();
+          rt.hubDeliveryRetries.set(dedupeKey, attempts);
+          deliveryFailed = true;
+          logLine(
+            $,
+            rt,
+            `hub delivery ${outcome} for ${headerField(event.event_id, 64)} (attempt ${attempts}/${HUB_DELIVERY_MAX_RETRIES}); holding cursor for retry`,
+          );
+          break;
+        }
+        rt.hubDeliveryRetries.delete(dedupeKey);
+        logLine(
+          $,
+          rt,
+          `hub delivery ${outcome} for ${headerField(event.event_id, 64)} after ${attempts} attempts; dropping to advance cursor`,
+        );
+        remember(rt, dedupeKey);
+        remember(rt, event.event_id);
+        continue;
+      }
+      rt.hubDeliveryRetries.delete(dedupeKey);
       announceHub($, rt, event);
       if (rt.inbox.on && event.delivery === 'ping') {
         rt.inboxPending.push(hubEventToNormalizedItem(event));
       }
-      await deliverHubEvent($, rt, event, text);
       remember(rt, dedupeKey);
       remember(rt, event.event_id);
       deliveredCount++;
@@ -1183,11 +1221,11 @@ async function tickHub($: EngineInterface, rt: Runtime, now: number): Promise<vo
     await flushInbox($, rt);
   }
 
-  if (parsed.cursor !== undefined && cursorAdvances(rt.hubCursor, parsed.cursor)) {
+  if (!deliveryFailed && parsed.cursor !== undefined && cursorAdvances(rt.hubCursor, parsed.cursor)) {
     rt.hubCursor = parsed.cursor;
     await persistHubCursor($, rt);
   }
-  if (deliveredCount > 0) showStatus($, rt);
+  if (deliveredCount > 0 || deliveryFailed) showStatus($, rt);
 }
 
 // --- model-callable tobor-hub tools ---

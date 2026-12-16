@@ -5,7 +5,11 @@
         "hooks": [
           {
             "type": "command",
-            "command": "tobor-hub subscribe --fail-open --topics inbox:self && tobor-hub poll --wait-ms 0 --format codex-session-start --fail-open"
+            "command": "tobor-hub subscribe --fail-open --topics inbox:self"
+          },
+          {
+            "type": "command",
+            "command": "tobor-hub poll --wait-ms 0 --format codex-session-start --fail-open"
           }
         ]
       }

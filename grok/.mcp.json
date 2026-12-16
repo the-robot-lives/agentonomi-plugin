@@ -6,7 +6,7 @@
     },
     "agentonomi": {
       "type": "http",
-      "url": "https://agentonomi.com/${AGENTONOMI_ORG}/endpoint/${AGENTONOMI_ENDPOINT:-default}/mcp",
+      "url": "https://agentonomi.com/${AGENTONOMI_ORG}/endpoint/${AGENTONOMI_ENDPOINT}/mcp",
       "headers": {
         "Authorization": "Bearer ${AGENTONOMI_API_KEY}"
       }

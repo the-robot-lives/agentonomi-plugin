@@ -53,8 +53,16 @@ const agyMcp = readJson('mcp_config.json');
 const agyHooks = readJson('hooks.json');
 if (agyPlugin.name !== plugin.name) fail(`plugin.json name "${agyPlugin.name}" must match "${plugin.name}"`);
 if (agyPlugin.version !== plugin.version) fail(`plugin.json version "${agyPlugin.version}" must match "${plugin.version}"`);
-if (!agyMcp.mcpServers?.['tobor-hub'] || !agyMcp.mcpServers?.agentonomi) {
+const agyToborHub = agyMcp.mcpServers?.['tobor-hub'];
+const agyAgentonomi = agyMcp.mcpServers?.agentonomi;
+if (!agyToborHub || !agyAgentonomi) {
   fail('mcp_config.json must register both "tobor-hub" and "agentonomi"');
+}
+if (typeof agyToborHub.command !== 'string' || agyToborHub.command.trim() === '') {
+  fail('mcp_config.json "tobor-hub" must define a non-empty command');
+}
+if (typeof agyAgentonomi.serverUrl !== 'string' || agyAgentonomi.serverUrl.trim() === '') {
+  fail('mcp_config.json "agentonomi" must define a non-empty serverUrl');
 }
 if (!agyHooks['tobor-hub-events']?.SessionStart || !agyHooks['tobor-hub-events']?.PreInvocation || !agyHooks['tobor-hub-events']?.Stop) {
   fail('hooks.json must define "tobor-hub-events" with SessionStart, PreInvocation, and Stop');
@@ -65,8 +73,17 @@ const grokMarket = readJson('.grok-plugin/marketplace.json');
 const grokPlugin = readJson('grok/.claude-plugin/plugin.json');
 const grokMcp = readJson('grok/.mcp.json');
 const grokHooks = readJson('grok/hooks/hooks.json');
-if (!Array.isArray(grokMarket.plugins) || !grokMarket.plugins.some((p) => p.name === plugin.name)) {
+const grokMarketEntry = Array.isArray(grokMarket.plugins)
+  ? grokMarket.plugins.find((p) => p.name === plugin.name)
+  : undefined;
+if (!grokMarketEntry) {
   fail('.grok-plugin/marketplace.json missing agentonomi entry');
+}
+if (grokMarketEntry.version !== plugin.version) {
+  fail(`.grok-plugin/marketplace.json entry version "${grokMarketEntry.version}" must match root plugin.json version "${plugin.version}"`);
+}
+if (grokMarket.version !== undefined && grokMarket.version !== plugin.version) {
+  fail(`.grok-plugin/marketplace.json version "${grokMarket.version}" must match root plugin.json version "${plugin.version}"`);
 }
 if (grokPlugin.name !== plugin.name || grokPlugin.version !== plugin.version) {
   fail('grok/.claude-plugin/plugin.json name/version must match root plugin.json');

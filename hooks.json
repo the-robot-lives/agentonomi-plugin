@@ -2,7 +2,10 @@
   "tobor-hub-events": {
     "SessionStart": [
       {
-        "command": "tobor-hub subscribe --fail-open --topics inbox:self && tobor-hub poll --wait-ms 0 --format agy-pre-invocation --fail-open"
+        "command": "tobor-hub subscribe --fail-open --topics inbox:self"
+      },
+      {
+        "command": "tobor-hub poll --wait-ms 0 --format agy-pre-invocation --fail-open"
       }
     ],
     "PreInvocation": [

@@ -6,9 +6,6 @@
     },
     "agentonomi": {
       "serverUrl": "https://agentonomi.com/${AGENTONOMI_ORG}/endpoint/${AGENTONOMI_ENDPOINT}/mcp",
-      "headers": {
-        "Authorization": "Bearer ${AGENTONOMI_API_KEY}"
-      },
       "variables": [
         {
           "name": "AGENTONOMI_ORG",
@@ -17,11 +14,6 @@
         {
           "name": "AGENTONOMI_ENDPOINT",
           "description": "MCP endpoint (tool preset) slug (e.g. default)"
-        },
-        {
-          "name": "AGENTONOMI_API_KEY",
-          "description": "Your agentonomi.com setup key (or leave empty for OAuth)",
-          "sensitive": true
         }
       ]
     }

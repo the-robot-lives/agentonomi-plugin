@@ -115,8 +115,17 @@ Accords** digest kit when `--with-accords` is given.
      slug), substitute `<your-org>` with their configured org slug; otherwise
      leave `<your-org>` and `<your-project>` as explicit placeholders to fill
      in. Never insert private or hardcoded org names.
-   - Append the starter section to the target `CLAUDE.md`/`AGENTS.md` (or
-     create it if missing) without overwriting existing project rules.
+   - Check the target file for existing idempotency markers
+     `<!-- agentonomi-starter:start -->` and `<!-- agentonomi-starter:end -->`:
+     - If both markers are already present, do **not** append a duplicate copy;
+       either update only the content between `<!-- agentonomi-starter:start -->`
+       and `<!-- agentonomi-starter:end -->` in place (preserving all
+       surrounding project rules) or skip if the user prefers to keep their
+       current copy.
+     - If the markers are not present, append the starter section wrapped in
+       `<!-- agentonomi-starter:start -->` / `<!-- agentonomi-starter:end -->`
+       to the target `CLAUDE.md`/`AGENTS.md` (or create it if missing) without
+       overwriting existing project rules.
 3. If `--with-accords` was passed (or the user opts in):
    - Copy `${CLAUDE_PLUGIN_ROOT}/templates/protocols/the-trinity-protocol.summary.md`
      and `${CLAUDE_PLUGIN_ROOT}/templates/protocols/the-accords.summary.md`

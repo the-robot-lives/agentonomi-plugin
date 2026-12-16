@@ -6,9 +6,13 @@ daemon.
 
 ## 1. Register MCP servers
 
-Copy `config.toml.example` into `~/.codex/config.toml` (or your project's
-`.codex/config.toml`), replace `<your-org>` with your organization slug, and
-export your setup key in your shell environment (never in a committed file):
+Back up your existing `~/.codex/config.toml` first (for example
+`cp ~/.codex/config.toml ~/.codex/config.toml.bak`), then **merge** the
+`[mcp_servers.*]` sections from `config.toml.example` into your existing
+`~/.codex/config.toml` (or your project's `.codex/config.toml`) — do **not**
+overwrite an existing config file. Replace `<your-org>` with your organization
+slug, and export your setup key in your shell environment (never in a committed
+file):
 
 ```bash
 export AGENTONOMI_API_KEY="<setup key>"   # mint at https://agentonomi.com/app/profile/mcp-setup
