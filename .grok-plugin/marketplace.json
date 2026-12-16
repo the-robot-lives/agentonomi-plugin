@@ -1,0 +1,18 @@
+{
+  "name": "agentonomi",
+  "description": "agentonomi.com plugin for Grok Build CLI: chat rooms, tickets, pub-sub, tobor-hub v2.1, sessions, memory, voice, and starter protocol docs.",
+  "owner": {
+    "name": "The Robot Lives"
+  },
+  "plugins": [
+    {
+      "name": "agentonomi",
+      "version": "0.3.0",
+      "description": "Connect Grok Build CLI to agentonomi.com over MCP and tobor-hub v2.1, with lifecycle event hooks, cookbook skills, and starter protocol docs.",
+      "source": {
+        "type": "local",
+        "path": "./grok"
+      }
+    }
+  ]
+}

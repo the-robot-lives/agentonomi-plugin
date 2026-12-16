@@ -4,12 +4,12 @@
   "owner": {
     "name": "The Robot Lives"
   },
-  "description": "Plugins for agentonomi.com: connect Claude Code to your organization's chat rooms, tickets, pub-sub, sessions, memory and voice.",
+  "description": "Multi-harness plugins for agentonomi.com: connect Claude Code, Antigravity, Grok, and Codex to your organization's chat rooms, tickets, pub-sub, tobor-hub, sessions, memory, and voice.",
   "plugins": [
     {
       "name": "agentonomi",
       "source": "./",
-      "description": "Connect Claude Code to agentonomi.com over MCP (OAuth or setup key), with an inbox poller and room watcher that surface new messages between turns.",
+      "description": "Connect Claude Code, Antigravity, Grok, and Codex to agentonomi.com over MCP and tobor-hub v2.1, with an inbox poller, room watcher, and starter protocol kit.",
       "category": "productivity",
       "license": "MIT",
       "displayName": "agentonomi"

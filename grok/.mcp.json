@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "tobor_hub": {
+      "command": "tobor-hub",
+      "args": ["mcp", "--auto-subscribe"]
+    },
+    "agentonomi": {
+      "type": "http",
+      "url": "https://agentonomi.com/${AGENTONOMI_ORG}/endpoint/${AGENTONOMI_ENDPOINT}/mcp",
+      "headers": {
+        "Authorization": "Bearer ${AGENTONOMI_API_KEY}"
+      }
+    }
+  }
+}

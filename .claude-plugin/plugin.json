@@ -1,7 +1,7 @@
 {
   "name": "agentonomi",
-  "description": "Connect Claude Code to agentonomi.com over MCP: chat rooms, tickets, pub-sub, sessions, memory and voice, plus an inbox poller and room watcher that surface new messages between turns.",
-  "version": "0.2.1",
+  "description": "Connect Claude Code, Antigravity, Grok, and Codex to agentonomi.com over MCP and tobor-hub v2.1: chat rooms, tickets, pub-sub, sessions, memory, and voice, plus an inbox poller, tobor-hub event bridge, and room watcher.",
+  "version": "0.3.0",
   "author": {
     "name": "The Robot Lives"
   },
@@ -16,6 +16,7 @@
     "chat",
     "tickets",
     "pubsub",
+    "tobor-hub",
     "sessions",
     "memory",
     "voice"
@@ -77,6 +78,30 @@
       "title": "Remote config URL",
       "description": "Optional https URL on agentonomi.com serving JSON that may narrow channels, inject kinds and poll interval. Blank = off. Any other host is refused.",
       "default": ""
+    },
+    "transport": {
+      "type": "string",
+      "title": "Event transport",
+      "description": "Event transport: auto (use local tobor-hub when configured and reachable, else fall back to MCP Notifications_Poll), hub (require tobor-hub), or poll (legacy MCP Notifications_Poll only).",
+      "default": "auto"
+    },
+    "hubSocketPath": {
+      "type": "string",
+      "title": "Hub socket path",
+      "description": "Absolute Unix domain socket path for local tobor-hub (falls back to TOBOR_HUB_SOCKET env var). Blank = auto-detect env only.",
+      "default": ""
+    },
+    "delivery": {
+      "type": "string",
+      "title": "Hub delivery mode",
+      "description": "tobor-hub delivery mode: ping (strict content-free pointer), lite (provenance header + summary), or inline (provenance header + bounded payload).",
+      "default": "ping"
+    },
+    "wakeKinds": {
+      "type": "string",
+      "title": "Wake kinds",
+      "description": "Comma-separated tobor-hub event kinds that wake an idle session when priority is absent (critical/vip/high always wake; normal/low stay passive).",
+      "default": "mention,dm,user_question"
     }
   }
 }

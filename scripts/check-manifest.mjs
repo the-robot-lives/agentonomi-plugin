@@ -1,9 +1,10 @@
 #!/usr/bin/env node
-// Structural manifest check — CI fallback when the claude CLI is unavailable.
-// Validates what `claude plugin validate --strict` covers for this scaffold:
-// manifest fields, marketplace/manifest name equality, and .mcp.json server entries.
+// Structural manifest check — CI fallback and multi-harness consistency gate.
+// Validates Claude Code (.claude-plugin/*, .mcp.json), Antigravity root
+// (plugin.json, mcp_config.json, hooks.json), Grok Build CLI (.grok-plugin/*,
+// grok/*), Codex snippets (adapters/codex/*), and starter templates.
 
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 
 const fail = (msg) => { console.error(`FAIL: ${msg}`); process.exit(1); };
 const readJson = (p) => {
@@ -42,5 +43,69 @@ for (const [k, v] of Object.entries(plugin.userConfig || {})) {
   const d = String(v.default ?? '');
   if (/the-robot-lives|noizu|tobor\.locker|\bloom\b/i.test(d)) fail(`userConfig.${k} default carries an internal name`);
 }
+for (const reqKey of ['transport', 'hubSocketPath', 'delivery', 'wakeKinds']) {
+  if (!(reqKey in (plugin.userConfig || {}))) fail(`.claude-plugin/plugin.json missing userConfig.${reqKey}`);
+}
 
-console.log('OK: manifests structurally valid; .mcp.json uses userConfig placeholders and no static credentials.');
+// Antigravity (agy) root manifests
+const agyPlugin = readJson('plugin.json');
+const agyMcp = readJson('mcp_config.json');
+const agyHooks = readJson('hooks.json');
+if (agyPlugin.name !== plugin.name) fail(`plugin.json name "${agyPlugin.name}" must match "${plugin.name}"`);
+if (agyPlugin.version !== plugin.version) fail(`plugin.json version "${agyPlugin.version}" must match "${plugin.version}"`);
+const agyToborHub = agyMcp.mcpServers?.['tobor-hub'];
+const agyAgentonomi = agyMcp.mcpServers?.agentonomi;
+if (!agyToborHub || !agyAgentonomi) {
+  fail('mcp_config.json must register both "tobor-hub" and "agentonomi"');
+}
+if (typeof agyToborHub.command !== 'string' || agyToborHub.command.trim() === '') {
+  fail('mcp_config.json "tobor-hub" must define a non-empty command');
+}
+if (typeof agyAgentonomi.serverUrl !== 'string' || agyAgentonomi.serverUrl.trim() === '') {
+  fail('mcp_config.json "agentonomi" must define a non-empty serverUrl');
+}
+if (!agyHooks['tobor-hub-events']?.SessionStart || !agyHooks['tobor-hub-events']?.PreInvocation || !agyHooks['tobor-hub-events']?.Stop) {
+  fail('hooks.json must define "tobor-hub-events" with SessionStart, PreInvocation, and Stop');
+}
+
+// Grok Build CLI bundle + marketplace
+const grokMarket = readJson('.grok-plugin/marketplace.json');
+const grokPlugin = readJson('grok/.claude-plugin/plugin.json');
+const grokMcp = readJson('grok/.mcp.json');
+const grokHooks = readJson('grok/hooks/hooks.json');
+const grokMarketEntry = Array.isArray(grokMarket.plugins)
+  ? grokMarket.plugins.find((p) => p.name === plugin.name)
+  : undefined;
+if (!grokMarketEntry) {
+  fail('.grok-plugin/marketplace.json missing agentonomi entry');
+}
+if (grokMarketEntry.version !== plugin.version) {
+  fail(`.grok-plugin/marketplace.json entry version "${grokMarketEntry.version}" must match root plugin.json version "${plugin.version}"`);
+}
+if (grokMarket.version !== undefined && grokMarket.version !== plugin.version) {
+  fail(`.grok-plugin/marketplace.json version "${grokMarket.version}" must match root plugin.json version "${plugin.version}"`);
+}
+if (grokPlugin.name !== plugin.name || grokPlugin.version !== plugin.version) {
+  fail('grok/.claude-plugin/plugin.json name/version must match root plugin.json');
+}
+if (!grokMcp.mcpServers?.tobor_hub || !grokMcp.mcpServers?.agentonomi) {
+  fail('grok/.mcp.json must register underscore-safe "tobor_hub" and "agentonomi"');
+}
+if (!grokHooks.hooks?.SessionStart || !grokHooks.hooks?.PostToolUse || !grokHooks.hooks?.Stop) {
+  fail('grok/hooks/hooks.json must define SessionStart, PostToolUse, and Stop');
+}
+
+// Codex adapter & starter templates
+for (const reqFile of [
+  'adapters/codex/config.toml.example',
+  'adapters/codex/hooks.json',
+  'adapters/codex/README.md',
+  'templates/AGENTONOMI-STARTER.md',
+  'templates/protocols/the-trinity-protocol.summary.md',
+  'templates/protocols/the-accords.summary.md',
+]) {
+  if (!existsSync(reqFile)) fail(`missing required file: ${reqFile}`);
+}
+readJson('adapters/codex/hooks.json');
+
+console.log('OK: all multi-harness manifests (Claude Code, Antigravity, Grok, Codex) and templates are structurally valid.');
