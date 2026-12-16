@@ -1,0 +1,22 @@
+{
+  "tobor-hub-events": {
+    "SessionStart": [
+      {
+        "command": "tobor-hub subscribe --fail-open --topics inbox:self"
+      },
+      {
+        "command": "tobor-hub poll --wait-ms 0 --format agy-pre-invocation --fail-open"
+      }
+    ],
+    "PreInvocation": [
+      {
+        "command": "tobor-hub poll --wait-ms 0 --format agy-pre-invocation --fail-open"
+      }
+    ],
+    "Stop": [
+      {
+        "command": "tobor-hub poll --wait-ms 0 --format agy-stop --fail-open"
+      }
+    ]
+  }
+}

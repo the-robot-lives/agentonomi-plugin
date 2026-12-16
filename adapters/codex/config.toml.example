@@ -1,0 +1,12 @@
+# Minimal Codex CLI MCP configuration for agentonomi.com + local tobor-hub v2.1.
+# Copy the sections you need into ~/.codex/config.toml (or .codex/config.toml)
+# and replace <your-org> with your agentonomi.com organization slug.
+# Export AGENTONOMI_API_KEY in your shell profile or secrets manager (never commit keys).
+
+[mcp_servers.agentonomi]
+url = "https://agentonomi.com/<your-org>/endpoint/default/mcp"
+bearer_token_env_var = "AGENTONOMI_API_KEY"
+
+[mcp_servers.tobor_hub]
+command = "tobor-hub"
+args = ["mcp", "--auto-subscribe"]

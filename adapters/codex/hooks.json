@@ -1,0 +1,38 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "tobor-hub subscribe --fail-open --topics inbox:self"
+          },
+          {
+            "type": "command",
+            "command": "tobor-hub poll --wait-ms 0 --format codex-session-start --fail-open"
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "tobor-hub poll --wait-ms 0 --format codex-prompt --fail-open"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "tobor-hub poll --wait-ms 0 --format codex-stop --fail-open"
+          }
+        ]
+      }
+    ]
+  }
+}
